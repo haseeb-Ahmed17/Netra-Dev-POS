@@ -38,6 +38,7 @@ import { StaffView } from './components/StaffView';
 import { StoreSettingsView } from './components/StoreSettingsView';
 import { SubscriptionLockModal } from './components/SubscriptionLockModal';
 import { TopBar } from './components/TopBar';
+import { PWAUpdatePrompt } from './components/PWAUpdatePrompt';
 import {
   TransactionsView,
   type ReturnRequestPayload,
@@ -3928,13 +3929,21 @@ export default function App() {
 
   if (!user) {
     return (
-      <AuthView
-        lang={lang}
-        onToggleLanguage={handleToggleLanguage}
-        onSignIn={handleSignIn}
-        onSignUp={handleSignUp}
-        t={t}
-      />
+      <>
+        <AuthView
+          lang={lang}
+          onToggleLanguage={handleToggleLanguage}
+          onSignIn={handleSignIn}
+          onSignUp={handleSignUp}
+          t={t}
+        />
+        <PWAUpdatePrompt
+          isOnline={isEffectiveOnline}
+          pendingSyncCount={0}
+          isSyncingOffline={false}
+          lang={lang}
+        />
+      </>
     );
   }
 
@@ -4476,6 +4485,14 @@ export default function App() {
           t={t}
         />
       )}
+
+      <PWAUpdatePrompt
+        isOnline={isEffectiveOnline}
+        pendingSyncCount={pendingSyncCount}
+        isSyncingOffline={isSyncingOffline}
+        onManualSync={() => user && void runOfflineSync(user.id, user.shopName)}
+        lang={lang}
+      />
     </div>
   );
 }

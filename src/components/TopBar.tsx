@@ -9,6 +9,7 @@ import {
 } from 'lucide-react';
 import type { TranslationStrings } from '../i18n';
 import type { Language, NavTab, SubscriptionRecord } from '../types';
+import { PWAInstallButton } from './PWAInstallButton';
 import { getDaysRemaining } from './SaasAdminView';
 
 interface TopBarProps {
@@ -157,8 +158,10 @@ export function TopBar({
           </div>
         </div>
 
-        {/* End Zone: Lock Register, Language Toggle, Logout */}
+        {/* End Zone: Install App, Lock Register, Language Toggle, Logout */}
         <div className="flex items-center gap-2 shrink-0">
+          <PWAInstallButton lang={lang} variant="topbar" />
+
           <button
             type="button"
             onClick={onLockScreen}

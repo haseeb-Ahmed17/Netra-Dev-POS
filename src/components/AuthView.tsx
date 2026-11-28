@@ -3,6 +3,7 @@ import { Languages, Lock, Mail, Store } from 'lucide-react';
 import type { TranslationStrings } from '../i18n';
 import { isSupabaseConfigured } from '../lib/supabaseClient';
 import type { Language } from '../types';
+import { PWAInstallButton } from './PWAInstallButton';
 
 interface AuthViewProps {
   lang: Language;
@@ -70,14 +71,17 @@ export function AuthView({
             {t.brandName}
           </span>
 
-          <button
-            type="button"
-            onClick={onToggleLanguage}
-            className="inline-flex items-center gap-2 px-4 py-2 text-sm font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition-colors whitespace-nowrap shrink-0 min-h-[40px] cursor-pointer"
-          >
-            <Languages className="w-4 h-4 shrink-0" aria-hidden="true" />
-            <span>{lang === 'en' ? 'EN / اردو' : 'اردو / EN'}</span>
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            <PWAInstallButton lang={lang} variant="auth" />
+            <button
+              type="button"
+              onClick={onToggleLanguage}
+              className="inline-flex items-center gap-2 px-4 py-2 text-sm font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition-colors whitespace-nowrap shrink-0 min-h-[40px] cursor-pointer"
+            >
+              <Languages className="w-4 h-4 shrink-0" aria-hidden="true" />
+              <span>{lang === 'en' ? 'EN / اردو' : 'اردو / EN'}</span>
+            </button>
+          </div>
         </div>
       </header>
 
