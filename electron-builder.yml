@@ -1,0 +1,46 @@
+appId: com.smartbitz.khaaspos
+productName: SmartBitz POS
+copyright: Copyright © 2026 SmartBitz
+asar: true
+directories:
+  buildResources: electron/assets
+  output: release
+files:
+  - dist/**/*
+  - electron/main.cjs
+  - electron/preload.cjs
+  - electron/staticServer.cjs
+  - electron/assets/icon.png
+  - electron/assets/icon.ico
+  - package.json
+  - "!electron/WINDOWS_DESKTOP.md"
+  - "!node_modules/**/*"
+  - "!server*.ts"
+  - "!api/**"
+  - "!src/**"
+  - "!supabase/**"
+  - "!tests/**"
+  - "!dev-dist/**"
+  - "!.env*"
+win:
+  icon: electron/assets/icon.ico
+  signExecutable: false
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: SmartBitz POS
+  uninstallDisplayName: SmartBitz POS
+  deleteAppDataOnUninstall: false
+portable:
+  artifactName: "SmartBitz-POS-${version}-Portable-x64.${ext}"
+npmRebuild: false

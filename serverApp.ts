@@ -841,6 +841,39 @@ export function createPosExpressApp(options?: CreatePosExpressAppOptions) {
   const app = express();
   const aiUsageTracker = new AiUsageTracker();
   const aiHowToCache = new SafePosHowToCache();
+
+  app.use((req: Request, res: Response, next) => {
+    const requestOrigin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+    if (requestOrigin) {
+      const configuredAppOrigin = (() => {
+        const raw = (process.env.APP_URL || '').trim();
+        if (!raw || raw === 'MY_APP_URL') return '';
+        try {
+          return new URL(raw).origin;
+        } catch {
+          return '';
+        }
+      })();
+      const isLoopbackOrigin = /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/i.test(requestOrigin);
+      const isAllowedConfiguredOrigin =
+        Boolean(configuredAppOrigin) && requestOrigin === configuredAppOrigin;
+
+      if (isLoopbackOrigin || isAllowedConfiguredOrigin) {
+        res.setHeader('Access-Control-Allow-Origin', requestOrigin);
+        res.setHeader('Vary', 'Origin');
+        res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+        res.setHeader(
+          'Access-Control-Allow-Headers',
+          'Content-Type, Authorization, x-staff-session, x-requested-with'
+        );
+        if (req.method.toUpperCase() === 'OPTIONS') {
+          return res.status(204).end();
+        }
+      }
+    }
+    return next();
+  });
+
   app.use(
     [
       '/api/webhooks/whatsapp',

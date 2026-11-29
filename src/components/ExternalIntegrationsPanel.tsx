@@ -31,6 +31,8 @@ import type {
   IntegrationProvider,
 } from '../types';
 import { formatDateTime } from '../i18n';
+import { isElectronRuntime } from '../lib/apiOrigin';
+import { openExternalUrlSafely } from '../lib/hardwareBridge';
 
 const DEV_SHOPIFY_CALLBACK =
   'https://ais-dev-hbpplwtzvqex64432xldip-339931245125.asia-east1.run.app/api/integrations/shopify/oauth/callback';
@@ -129,7 +131,16 @@ export function ExternalIntegrationsPanel() {
       }
     };
     window.addEventListener('message', onMessage);
-    return () => window.removeEventListener('message', onMessage);
+    const onFocus = () => {
+      if (isElectronRuntime()) {
+        void loadAll();
+      }
+    };
+    window.addEventListener('focus', onFocus);
+    return () => {
+      window.removeEventListener('message', onMessage);
+      window.removeEventListener('focus', onFocus);
+    };
   }, [loadAll]);
 
   const getProvider = (provider: IntegrationProvider): ExternalIntegrationSummary => {
@@ -167,6 +178,17 @@ export function ExternalIntegrationsPanel() {
     if (res.ok === false) {
       setFeedbackError(res.error);
       return;
+    }
+
+    if (isElectronRuntime()) {
+      const openedExternally = await openExternalUrlSafely(res.authUrl);
+      if (openedExternally) {
+        setShopifyFallbackAuthUrl(res.authUrl);
+        setFeedbackSuccess(
+          'Opened Shopify authorization in your system browser. Complete approval there and return to SmartBitz POS.'
+        );
+        return;
+      }
     }
 
     const openerFn = typeof window !== 'undefined' ? window['open'] : undefined;

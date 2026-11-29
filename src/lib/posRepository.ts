@@ -47,6 +47,7 @@ import type {
   UdhaarEntry,
   Vendor,
 } from '../types';
+import { resolveApiUrl } from './apiOrigin';
 import { deterministicDemoUuid, generateUuid } from './idUtils';
 import {
   idbGetItem,
@@ -178,7 +179,7 @@ export async function fetchBootstrapStatusFromServer(): Promise<{
     return null;
   }
   try {
-    const resp = await fetch('/api/staff/bootstrap-status', {
+    const resp = await fetch(resolveApiUrl('/api/staff/bootstrap-status'), {
       method: 'GET',
       headers: {
         Authorization: `Bearer ${accessToken}`,
@@ -246,7 +247,7 @@ export async function checkIsSuperAdmin(userId: string): Promise<boolean> {
   let accessToken = await getSupabaseAccessToken();
   if (accessToken && typeof fetch === 'function') {
     try {
-      let resp = await fetch('/api/admin/me', {
+      let resp = await fetch(resolveApiUrl('/api/admin/me'), {
         method: 'GET',
         headers: {
           Authorization: `Bearer ${accessToken}`,
@@ -256,7 +257,7 @@ export async function checkIsSuperAdmin(userId: string): Promise<boolean> {
         const refreshedToken = await getSupabaseAccessToken(true);
         if (refreshedToken && refreshedToken !== accessToken) {
           accessToken = refreshedToken;
-          resp = await fetch('/api/admin/me', {
+          resp = await fetch(resolveApiUrl('/api/admin/me'), {
             method: 'GET',
             headers: {
               Authorization: `Bearer ${accessToken}`,
@@ -325,7 +326,7 @@ export async function authorizeServerAction(
     if (staffToken) {
       headers['x-staff-session'] = staffToken;
     }
-    const resp = await fetch('/api/rbac/authorize', {
+    const resp = await fetch(resolveApiUrl('/api/rbac/authorize'), {
       method: 'POST',
       headers,
       body: JSON.stringify({ action, customPermissions }),
@@ -4187,7 +4188,7 @@ export async function verifyStaffPinRecord(
     const accessToken = await getSupabaseAccessToken();
     if (accessToken && typeof fetch === 'function') {
       try {
-        const resp = await fetch('/api/staff/verify-pin', {
+        const resp = await fetch(resolveApiUrl('/api/staff/verify-pin'), {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -4347,7 +4348,7 @@ export async function setupInitialAdminRecord(
     const accessToken = await getSupabaseAccessToken();
     if (accessToken && typeof fetch === 'function') {
       try {
-        const resp = await fetch('/api/staff/bootstrap-admin', {
+        const resp = await fetch(resolveApiUrl('/api/staff/bootstrap-admin'), {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -4622,7 +4623,7 @@ export async function saveEmployeeRecord(
           Authorization: `Bearer ${accessToken}`,
         };
         if (staffToken) headers['x-staff-session'] = staffToken;
-        const resp = await fetch('/api/staff/save-employee', {
+        const resp = await fetch(resolveApiUrl('/api/staff/save-employee'), {
           method: 'POST',
           headers,
           body: JSON.stringify({
@@ -4745,8 +4746,10 @@ export async function deleteEmployeeRecord(
           Authorization: `Bearer ${accessToken}`,
         };
         if (staffToken) headers['x-staff-session'] = staffToken;
-        const resp = await fetch(`/api/staff/${encodeURIComponent(employeeId)}`, {
-          method: 'DELETE',
+        const resp = await fetch(
+          resolveApiUrl(`/api/staff/${encodeURIComponent(employeeId)}`),
+          {
+            method: 'DELETE',
           headers,
         });
         if (resp.status !== 404 && resp.status < 500 && isJsonApiResponse(resp)) {
@@ -5253,7 +5256,7 @@ export async function fetchAllSubscriptions(): Promise<{
     const accessToken = await getSupabaseAccessToken();
     if (accessToken && typeof fetch === 'function') {
       try {
-        const resp = await fetch('/api/admin/subscriptions', {
+        const resp = await fetch(resolveApiUrl('/api/admin/subscriptions'), {
           method: 'GET',
           headers: { Authorization: `Bearer ${accessToken}` },
         });
@@ -5387,7 +5390,7 @@ export async function adminUpdateSubscription(
     if (accessToken && typeof fetch === 'function') {
       try {
         const resp = await fetch(
-          `/api/admin/subscriptions/${encodeURIComponent(targetUserId)}`,
+          resolveApiUrl(`/api/admin/subscriptions/${encodeURIComponent(targetUserId)}`),
           {
             method: 'POST',
             headers: {
@@ -5504,7 +5507,7 @@ export async function adminUpdateSubscriptionMeta(
     if (accessToken && typeof fetch === 'function') {
       try {
         const resp = await fetch(
-          `/api/admin/subscriptions/${encodeURIComponent(targetUserId)}`,
+          resolveApiUrl(`/api/admin/subscriptions/${encodeURIComponent(targetUserId)}`),
           {
             method: 'POST',
             headers: {
@@ -5750,7 +5753,7 @@ export async function fetchAiAssistantStatus(
   };
 
   try {
-    let resp = await fetch('/api/ai/status', {
+    let resp = await fetch(resolveApiUrl('/api/ai/status'), {
       method: 'GET',
       headers: buildHeaders(accessToken),
       signal,
@@ -5760,7 +5763,7 @@ export async function fetchAiAssistantStatus(
       const refreshed = await getSupabaseAccessToken(true);
       if (refreshed && refreshed !== accessToken) {
         accessToken = refreshed;
-        resp = await fetch('/api/ai/status', {
+        resp = await fetch(resolveApiUrl('/api/ai/status'), {
           method: 'GET',
           headers: buildHeaders(accessToken),
           signal,
@@ -5843,7 +5846,7 @@ export async function askAiAssistant(
       stream: wantsStream,
     };
 
-    let resp = await fetch('/api/ai/assist', {
+    let resp = await fetch(resolveApiUrl('/api/ai/assist'), {
       method: 'POST',
       headers: buildHeaders(accessToken),
       body: JSON.stringify(requestBody),
@@ -5854,7 +5857,7 @@ export async function askAiAssistant(
       const refreshed = await getSupabaseAccessToken(true);
       if (refreshed && refreshed !== accessToken) {
         accessToken = refreshed;
-        resp = await fetch('/api/ai/assist', {
+        resp = await fetch(resolveApiUrl('/api/ai/assist'), {
           method: 'POST',
           headers: buildHeaders(accessToken),
           body: JSON.stringify(requestBody),
@@ -6008,7 +6011,7 @@ export async function fetchPublicStorefront(
   slug: string
 ): Promise<{ ok: true; storefront: PublicStorefrontData } | { ok: false; error: string }> {
   try {
-    const resp = await fetch(`/api/storefront/${encodeURIComponent(slug)}`);
+    const resp = await fetch(resolveApiUrl(`/api/storefront/${encodeURIComponent(slug)}`));
     if (!isJsonApiResponse(resp)) {
       return { ok: false, error: 'Storefront service is unavailable in this environment.' };
     }
@@ -6055,7 +6058,9 @@ export async function submitPublicStorefrontOrder(
   | { ok: false; error: string }
 > {
   try {
-    const resp = await fetch(`/api/storefront/${encodeURIComponent(slug)}/orders`, {
+    const resp = await fetch(
+      resolveApiUrl(`/api/storefront/${encodeURIComponent(slug)}/orders`),
+      {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -6105,12 +6110,13 @@ async function authenticatedOmnichannelFetch(
     if (staffToken) h['x-staff-session'] = staffToken;
     return h;
   };
-  let resp = await fetch(url, { ...init, headers: makeHeaders(token) });
+  const targetUrl = resolveApiUrl(url);
+  let resp = await fetch(targetUrl, { ...init, headers: makeHeaders(token) });
   if (resp.status === 401) {
     const refreshed = await getSupabaseAccessToken(true);
     if (refreshed && refreshed !== token) {
       token = refreshed;
-      resp = await fetch(url, { ...init, headers: makeHeaders(token) });
+      resp = await fetch(targetUrl, { ...init, headers: makeHeaders(token) });
     }
   }
   return resp;

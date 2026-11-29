@@ -26,6 +26,7 @@ import {
   resolveProductStockForBranch,
   slugifyStoreName,
 } from '../lib/omnichannelOrders';
+import { resolvePublicAppOrigin } from '../lib/apiOrigin';
 import { hasRolePermission } from '../lib/rbac';
 import {
   formatQuantity,
@@ -354,9 +355,10 @@ export function OrderManagementView({
     setActionSuccess(`Created order ${res.order.orderNumber} (Pending acceptance).`);
   };
 
+  const publicOrigin = resolvePublicAppOrigin();
   const shareableStorefrontUrl =
-    typeof window !== 'undefined'
-      ? `${window.location.origin}/?store=${encodeURIComponent(
+    publicOrigin
+      ? `${publicOrigin}/?store=${encodeURIComponent(
           storeSettings.storefrontSlug || slugifyStoreName(storeSettings.storeName)
         )}`
       : `/?store=${encodeURIComponent(

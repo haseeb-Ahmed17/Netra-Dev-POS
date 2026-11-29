@@ -9,6 +9,7 @@ import type {
 import { formatQuantityWithUnit } from './unitUtils';
 import { getAuthenticatedRequestHeaders } from './supabaseClient';
 import { generateUuid } from './idUtils';
+import { resolveApiUrl } from './apiOrigin';
 
 export function normalizeWhatsAppPhone(phone: string): string {
   const digits = phone.replace(/[^\d+]/g, '');
@@ -160,7 +161,7 @@ export async function dispatchWhatsAppMessage(params: {
 
   try {
     const headers = await getAuthenticatedRequestHeaders();
-    const res = await fetch('/api/whatsapp/send', {
+    const res = await fetch(resolveApiUrl('/api/whatsapp/send'), {
       method: 'POST',
       headers,
       body: JSON.stringify({

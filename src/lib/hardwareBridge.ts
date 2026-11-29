@@ -83,12 +83,22 @@ export function subscribeCustomerDisplay(
   };
 }
 
+export interface DesktopShutdownState {
+  pendingSyncCount: number;
+  isSyncing: boolean;
+  lang: Language;
+}
+
 export interface DesktopBridge {
   isElectron?: boolean;
+  apiOrigin?: string;
+  appVersion?: string;
   openCashDrawer?: () => Promise<{ ok: boolean; error?: string }>;
   openCustomerDisplay?: () => Promise<{ opened: boolean }>;
   printReceipt?: () => Promise<{ ok: boolean; error?: string | null }>;
   printSilent?: () => Promise<{ ok: boolean; error?: string }>;
+  openExternal?: (url: string) => Promise<{ ok: boolean; error?: string }>;
+  updateShutdownState?: (state: DesktopShutdownState) => void;
   platform?: string;
 }
 
@@ -97,6 +107,18 @@ declare global {
     smartbitzDesktop?: DesktopBridge;
     Capacitor?: { isNativePlatform?: () => boolean; getPlatform?: () => string };
   }
+}
+
+export async function openExternalUrlSafely(url: string): Promise<boolean> {
+  if (typeof window === 'undefined' || !/^https?:\/\//i.test(url.trim())) {
+    return false;
+  }
+  if (window.smartbitzDesktop?.openExternal) {
+    const res = await window.smartbitzDesktop.openExternal(url.trim());
+    return Boolean(res?.ok);
+  }
+  const opened = window.open(url.trim(), '_blank', 'noopener,noreferrer');
+  return Boolean(opened);
 }
 
 export interface HardwareCapabilities {

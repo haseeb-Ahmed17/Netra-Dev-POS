@@ -1,7 +1,10 @@
 {
-  "name": "react-example",
+  "name": "smartbitz-pos",
   "private": true,
-  "version": "0.0.0",
+  "version": "1.0.0",
+  "description": "SmartBitz POS — Bilingual English & Urdu offline-first Point of Sale desktop and web application",
+  "author": "SmartBitz",
+  "main": "electron/main.cjs",
   "type": "module",
   "scripts": {
     "dev": "tsx server.ts",
@@ -11,6 +14,8 @@
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
     "electron:dev": "electron electron/main.cjs",
+    "electron:start": "vite build && ELECTRON_USE_DIST=1 electron .",
+    "electron:dist:win": "vite build && electron-builder --win --x64",
     "cap:sync": "npx cap sync"
   },
   "dependencies": {
@@ -35,6 +40,8 @@
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
     "autoprefixer": "^10.4.21",
+    "electron": "^45.5.0",
+    "electron-builder": "^26.18.0",
     "esbuild": "^0.25.0",
     "tailwindcss": "^4.3.3",
     "tsx": "^4.21.0",

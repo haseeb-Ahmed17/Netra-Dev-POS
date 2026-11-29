@@ -47,6 +47,7 @@ import { UdhaarView } from './components/UdhaarView';
 import { VendorsView } from './components/VendorsView';
 import { createDefaultStoreSettings } from './data/initialData';
 import { TRANSLATIONS } from './i18n';
+import { resolveApiUrl } from './lib/apiOrigin';
 import type { ImportedProductDraft } from './lib/csvUtils';
 import {
   broadcastCustomerDisplay,
@@ -580,6 +581,14 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [syncToastMessage]);
 
+  useEffect(() => {
+    window.smartbitzDesktop?.updateShutdownState?.({
+      pendingSyncCount,
+      isSyncing: isSyncingOffline,
+      lang,
+    });
+  }, [pendingSyncCount, isSyncingOffline, lang]);
+
   // Listen for browser online/offline, tab focus, and periodic retry to sync queued offline sales safely
   useEffect(() => {
     const handleOnline = () => {
@@ -717,7 +726,7 @@ export default function App() {
         if (active) setLoadingData(false);
       });
 
-    void fetch('/api/health')
+    void fetch(resolveApiUrl('/api/health'))
       .then((r) => (r.ok ? r.json() : null))
       .then((h: { whatsappConfigured?: boolean } | null) => {
         if (active && h && typeof h.whatsappConfigured === 'boolean') {
