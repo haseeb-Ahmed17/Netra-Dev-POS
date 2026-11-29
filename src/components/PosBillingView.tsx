@@ -133,7 +133,9 @@ interface PosBillingViewProps {
   onResumeHeldBill?: (bill: HeldBill) => void;
   onDiscardHeldBill?: (billId: string) => void;
   onOpenCustomerDisplay?: () => void;
-  onCompleteSale: (payload: PosCheckoutPayload) => OrderRecord | null;
+  onCompleteSale: (
+    payload: PosCheckoutPayload
+  ) => Promise<OrderRecord | null> | OrderRecord | null;
   onGoToDashboard: () => void;
   lastCompletedOrder: OrderRecord | null;
   scannerDisabled?: boolean;
@@ -682,7 +684,7 @@ export function PosBillingView({
     setQuickKhataSchedule('1_week');
   };
 
-  const executeCheckout = () => {
+  const executeCheckout = async () => {
     if (
       isSubmittingSale ||
       lineItems.length === 0 ||
@@ -739,7 +741,7 @@ export function PosBillingView({
         ? paymentSplits[0]?.method || 'cash'
         : paymentMethod;
 
-      const created = onCompleteSale({
+      const created = await onCompleteSale({
         customerId: resolvedCrmCustomerId,
         customerName: resolvedName,
         udhaarCustomerId: resolvedUdhaarCustomerId,

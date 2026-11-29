@@ -20,6 +20,7 @@ interface TopBarProps {
   subscription: SubscriptionRecord | null;
   onLockScreen: () => void;
   isOnline: boolean;
+  canRetrySync?: boolean;
   pendingSyncCount: number;
   isSyncingOffline: boolean;
   onManualSync: () => void;
@@ -38,6 +39,7 @@ export function TopBar({
   subscription,
   onLockScreen,
   isOnline,
+  canRetrySync,
   pendingSyncCount,
   isSyncingOffline,
   onManualSync,
@@ -134,27 +136,30 @@ export function TopBar({
               </span>
             </span>
 
-            {pendingSyncCount > 0 && (
-              <button
-                type="button"
-                disabled={!isOnline || isSyncingOffline}
-                onClick={onManualSync}
-                title={isOnline ? t.syncNowBtn : t.offlineStatusLabel}
-                className={`inline-flex items-center gap-1 px-2 py-1 rounded-md text-xs font-mono font-semibold tabular-nums whitespace-nowrap border transition-colors ${
-                  isOnline
-                    ? 'bg-teal-50 text-teal-800 border-teal-200 hover:bg-teal-100 cursor-pointer'
-                    : 'bg-amber-100 text-amber-900 border-amber-300 cursor-default'
-                }`}
-              >
-                <RefreshCw
-                  className={`w-3 h-3 shrink-0 ${isSyncingOffline ? 'animate-spin' : ''}`}
-                  aria-hidden="true"
-                />
-                <span>
-                  {pendingSyncCount} {t.pendingSyncLabel}
-                </span>
-              </button>
-            )}
+            {pendingSyncCount > 0 && (() => {
+              const syncAllowed = canRetrySync ?? isOnline;
+              return (
+                <button
+                  type="button"
+                  disabled={!syncAllowed || isSyncingOffline}
+                  onClick={onManualSync}
+                  title={syncAllowed ? t.syncNowBtn : t.offlineStatusLabel}
+                  className={`inline-flex items-center gap-1 px-2 py-1 rounded-md text-xs font-mono font-semibold tabular-nums whitespace-nowrap border transition-colors ${
+                    syncAllowed
+                      ? 'bg-teal-50 text-teal-800 border-teal-200 hover:bg-teal-100 cursor-pointer'
+                      : 'bg-amber-100 text-amber-900 border-amber-300 cursor-default'
+                  }`}
+                >
+                  <RefreshCw
+                    className={`w-3 h-3 shrink-0 ${isSyncingOffline ? 'animate-spin' : ''}`}
+                    aria-hidden="true"
+                  />
+                  <span>
+                    {pendingSyncCount} {t.pendingSyncLabel}
+                  </span>
+                </button>
+              );
+            })()}
           </div>
         </div>
 

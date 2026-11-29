@@ -59,6 +59,7 @@ import {
   loadExtendedModulesSync,
   parseWorkspaceBackupJson,
   saveExtendedModules,
+  saveExtendedModulesAsync,
   type ExtendedWorkspaceModules,
 } from './lib/posExtendedStore';
 import {
@@ -67,6 +68,7 @@ import {
   authorizeServerAction,
   bulkUpsertProductsRecord,
   checkIsSuperAdmin,
+  clearOfflineAuthContext,
   createOmnichannelOrderApi,
   deleteCustomerRecord,
   deleteEmployeeRecord,
@@ -79,6 +81,7 @@ import {
   fetchWorkspaceData,
   getActiveShopkeeper,
   getOfflineQueue,
+  getOfflineQueueAsync,
   insertInventoryAdjustmentRecord,
   insertOrderRecord,
   insertPurchaseRecord,
@@ -87,6 +90,7 @@ import {
   resetUserDemoWorkspace,
   restoreWorkspaceSnapshotLocally,
   saveEmployeeRecord,
+  saveOfflineAuthContext,
   saveStorefrontSettingsApi,
   setupInitialAdminRecord,
   signInShopkeeper,
@@ -401,18 +405,20 @@ export default function App() {
           const nextEmail = session.user.email ?? '';
           const nextShop =
             (session.user.user_metadata?.shop_name as string) || 'Khaas Retail';
+          const nextUser: ShopkeeperUser = {
+            id: nextId,
+            email: nextEmail,
+            shopName: nextShop,
+          };
           setUser((prev) =>
             prev &&
             prev.id === nextId &&
             prev.email === nextEmail &&
             prev.shopName === nextShop
               ? prev
-              : {
-                  id: nextId,
-                  email: nextEmail,
-                  shopName: nextShop,
-                }
+              : nextUser
           );
+          void saveOfflineAuthContext(nextUser, session);
           if (
             event === 'TOKEN_REFRESHED' ||
             event === 'USER_UPDATED' ||
@@ -420,7 +426,8 @@ export default function App() {
           ) {
             setAuthSessionRefreshTick((prev) => prev + 1);
           }
-        } else {
+        } else if (event === 'SIGNED_OUT') {
+          void clearOfflineAuthContext();
           setUser(null);
         }
       });
@@ -521,7 +528,7 @@ export default function App() {
   const runOfflineSync = useCallback(
     async (targetUserId: string, targetShopName?: string) => {
       if (syncInFlightRef.current) return;
-      const queuedForUser = getOfflineQueue(targetUserId);
+      const queuedForUser = await getOfflineQueueAsync(targetUserId);
       if (queuedForUser.length === 0) {
         setPendingSyncCount(0);
         return;
@@ -540,7 +547,7 @@ export default function App() {
               ...prev,
               syncHistory: [...res.events, ...prev.syncHistory].slice(0, 150),
             };
-            saveExtendedModules(targetUserId, next);
+            void saveExtendedModulesAsync(targetUserId, next);
             return next;
           });
         }
@@ -573,7 +580,7 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [syncToastMessage]);
 
-  // Listen for browser online / offline transitions and auto-sync queued sales
+  // Listen for browser online/offline, tab focus, and periodic retry to sync queued offline sales safely
   useEffect(() => {
     const handleOnline = () => {
       setBrowserOnline(true);
@@ -585,14 +592,36 @@ export default function App() {
     const handleOffline = () => {
       setBrowserOnline(false);
     };
+    const handleVisibilityOrFocus = () => {
+      const online = typeof navigator === 'undefined' ? true : navigator.onLine !== false;
+      setBrowserOnline(online);
+      if (online && user && document.visibilityState !== 'hidden') {
+        void runOfflineSync(user.id, user.shopName);
+      }
+    };
 
     window.addEventListener('online', handleOnline);
     window.addEventListener('offline', handleOffline);
+    window.addEventListener('focus', handleVisibilityOrFocus);
+    document.addEventListener('visibilitychange', handleVisibilityOrFocus);
+
+    const retryTimer =
+      user && pendingSyncCount > 0 && browserOnline
+        ? window.setInterval(() => {
+            if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+              void runOfflineSync(user.id, user.shopName);
+            }
+          }, 30000)
+        : null;
+
     return () => {
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
+      window.removeEventListener('focus', handleVisibilityOrFocus);
+      document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
+      if (retryTimer !== null) window.clearInterval(retryTimer);
     };
-  }, [user, runOfflineSync]);
+  }, [user, pendingSyncCount, browserOnline, runOfflineSync]);
 
   // Load private shopkeeper workspace data whenever user changes
   useEffect(() => {
@@ -669,14 +698,17 @@ export default function App() {
       });
 
     fetchWorkspaceData(user.id, user.shopName)
-      .then((ws) => {
+      .then(async (ws) => {
         if (!active) return;
         applyWorkspaceData(user.id, ws);
         setWorkspaceLoadedUserId(user.id);
+        const queued = await getOfflineQueueAsync(user.id);
+        if (!active) return;
+        setPendingSyncCount(queued.length);
         if (
           !ws.isOffline &&
           (typeof navigator === 'undefined' || navigator.onLine !== false) &&
-          getOfflineQueue(user.id).length > 0
+          queued.length > 0
         ) {
           void runOfflineSync(user.id, user.shopName);
         }
@@ -851,7 +883,8 @@ export default function App() {
     setRetryingSync(true);
     try {
       await loadWorkspace(user.id, user.shopName);
-      if (getOfflineQueue(user.id).length > 0) {
+      const queued = await getOfflineQueueAsync(user.id);
+      if (queued.length > 0) {
         await runOfflineSync(user.id, user.shopName);
       }
     } finally {
@@ -1284,7 +1317,7 @@ export default function App() {
     };
   };
 
-  const handleCompleteSale = ({
+  const handleCompleteSale = async ({
     customerId,
     customerName,
     udhaarCustomerId,
@@ -1298,8 +1331,16 @@ export default function App() {
     transactionId,
     clientTxRef,
     inlineNewUdhaarCustomer,
-  }: PosCheckoutPayload): OrderRecord | null => {
+  }: PosCheckoutPayload): Promise<OrderRecord | null> => {
     if (!user || cart.length === 0 || isSubscriptionLocked) return null;
+    if (isScreenLocked || !staffSession) {
+      setRbacNotice(t.lockScreenSubtitle);
+      return null;
+    }
+    if (!hasRolePermission(activeRole, 'pos.checkout', activeEmployee?.customPermissions)) {
+      setRbacNotice(t.rbacUnauthorizedError);
+      return null;
+    }
 
     if (clientTxRef) {
       const existingByRef = orders.find((o) => o.clientTxRef === clientTxRef);
@@ -1464,7 +1505,6 @@ export default function App() {
         newUdhaarCustomer = createdKhata;
         effectiveUdhaarCustomerId = createdKhata.id;
         effectiveCustomerName = createdKhata.name;
-        setUdhaarCustomers((prev) => [createdKhata, ...prev]);
 
         const existingCrm = customers.find((c) => {
           const cDigits = normalizePhone(c.phone);
@@ -1478,9 +1518,6 @@ export default function App() {
             balance: roundCurrency(existingCrm.balance + udhaarPortion),
           };
           effectiveCustomerId = updatedCustomer.id;
-          setCustomers((prev) =>
-            prev.map((c) => (c.id === updatedCustomer!.id ? updatedCustomer! : c))
-          );
         } else {
           const createdCrm: Customer = {
             id: generateUuid(),
@@ -1493,7 +1530,6 @@ export default function App() {
           };
           updatedCustomer = createdCrm;
           effectiveCustomerId = createdCrm.id;
-          setCustomers((prev) => [createdCrm, ...prev]);
         }
       } else {
         let resolvedKhata = effectiveUdhaarCustomerId
@@ -1540,7 +1576,6 @@ export default function App() {
           };
           newUdhaarCustomer = createdKhata;
           resolvedKhata = createdKhata;
-          setUdhaarCustomers((prev) => [createdKhata, ...prev]);
         }
 
         effectiveUdhaarCustomerId = resolvedKhata.id;
@@ -1552,9 +1587,6 @@ export default function App() {
             balance: roundCurrency(resolvedCrm.balance + udhaarPortion),
           };
           effectiveCustomerId = updatedCustomer.id;
-          setCustomers((prev) =>
-            prev.map((c) => (c.id === updatedCustomer!.id ? updatedCustomer! : c))
-          );
         } else {
           const createdCrm: Customer = {
             id: generateUuid(),
@@ -1567,7 +1599,6 @@ export default function App() {
           };
           updatedCustomer = createdCrm;
           effectiveCustomerId = createdCrm.id;
-          setCustomers((prev) => [createdCrm, ...prev]);
         }
       }
     } else {
@@ -1677,6 +1708,41 @@ export default function App() {
         receiptNumber: newOrder.receiptNumber,
         createdAt: newOrder.createdAt,
       };
+    }
+
+    // Persist locally (IndexedDB + localStorage fallback) and queue/push BEFORE confirming receipt or clearing cart
+    const persistResult = await insertOrderRecord(
+      user.id,
+      newOrder,
+      updatedProducts,
+      newUdhaarEntry,
+      updatedCustomer,
+      newUdhaarCustomer
+    );
+
+    if (!persistResult.persistedLocally) {
+      setCloudSyncError(
+        persistResult.persistenceError ||
+          'Unable to persist sale locally. Please check device storage and try again.'
+      );
+      return null;
+    }
+
+    if (newUdhaarCustomer) {
+      setUdhaarCustomers((prev) =>
+        prev.some((c) => c.id === newUdhaarCustomer!.id)
+          ? prev
+          : [newUdhaarCustomer!, ...prev]
+      );
+    }
+    if (updatedCustomer) {
+      setCustomers((prev) =>
+        prev.some((c) => c.id === updatedCustomer!.id)
+          ? prev.map((c) => (c.id === updatedCustomer!.id ? updatedCustomer! : c))
+          : [updatedCustomer!, ...prev]
+      );
+    }
+    if (newUdhaarEntry) {
       setUdhaarEntries((prev) => [...prev, newUdhaarEntry!]);
     }
 
@@ -1745,23 +1811,15 @@ export default function App() {
     setActiveReceiptIsReprint(false);
     setActiveReceiptOrder(newOrder);
 
-    insertOrderRecord(
-      user.id,
-      newOrder,
-      updatedProducts,
-      newUdhaarEntry,
-      updatedCustomer,
-      newUdhaarCustomer
-    ).then(({ syncError, queuedOffline }) => {
-      setPendingSyncCount(getOfflineQueue(user.id).length);
-      if (queuedOffline) {
-        setNetworkReachable(false);
-        setOfflineSaleNotice(true);
-      } else {
-        setNetworkReachable(true);
-        if (syncError) setCloudSyncError(syncError);
-      }
-    });
+    const refreshedQueue = await getOfflineQueueAsync(user.id);
+    setPendingSyncCount(refreshedQueue.length);
+    if (persistResult.queuedOffline) {
+      setNetworkReachable(false);
+      setOfflineSaleNotice(true);
+    } else {
+      setNetworkReachable(true);
+      if (persistResult.syncError) setCloudSyncError(persistResult.syncError);
+    }
 
     return newOrder;
   };
@@ -3970,6 +4028,7 @@ export default function App() {
         subscription={subscription}
         onLockScreen={handleLockScreen}
         isOnline={isEffectiveOnline}
+        canRetrySync={browserOnline}
         pendingSyncCount={pendingSyncCount}
         isSyncingOffline={isSyncingOffline}
         onManualSync={() => user && void runOfflineSync(user.id, user.shopName)}
@@ -4487,7 +4546,7 @@ export default function App() {
       )}
 
       <PWAUpdatePrompt
-        isOnline={isEffectiveOnline}
+        isOnline={browserOnline}
         pendingSyncCount={pendingSyncCount}
         isSyncingOffline={isSyncingOffline}
         onManualSync={() => user && void runOfflineSync(user.id, user.shopName)}

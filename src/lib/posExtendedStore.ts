@@ -12,7 +12,7 @@ import type {
   SyncHistoryEntry,
   WhatsAppMessageLog,
 } from '../types';
-import { idbGetItem, idbSetItem } from './indexedDbStore';
+import { idbGetItem, idbSetItem, idbSetItemDetailed } from './indexedDbStore';
 
 export interface ExtendedWorkspaceModules {
   branches: Branch[];
@@ -103,6 +103,24 @@ export async function loadExtendedModulesAsync(
   return syncData;
 }
 
+export async function saveExtendedModulesAsync(
+  userId: string,
+  modules: ExtendedWorkspaceModules
+): Promise<{ ok: boolean; error?: string }> {
+  let lsOk = false;
+  try {
+    globalThis.localStorage?.setItem(extStorageKey(userId), JSON.stringify(modules));
+    lsOk = true;
+  } catch {
+    // ignore storage quota errors; IndexedDB retains full snapshot
+  }
+  const idbRes = await idbSetItemDetailed(extStorageKey(userId), modules);
+  if (idbRes.ok || lsOk) {
+    return { ok: true };
+  }
+  return { ok: false, error: idbRes.error || 'Unable to persist extended modules.' };
+}
+
 export function saveExtendedModules(
   userId: string,
   modules: ExtendedWorkspaceModules
@@ -112,7 +130,7 @@ export function saveExtendedModules(
   } catch {
     // ignore storage quota errors; IndexedDB retains full snapshot
   }
-  void idbSetItem(extStorageKey(userId), modules);
+  void idbSetItemDetailed(extStorageKey(userId), modules);
 }
 
 export interface FullBackupPayload {

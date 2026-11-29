@@ -1,5 +1,5 @@
-import { useState } from 'react';
-import { Languages, Lock, Mail, Store } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { Languages, Lock, Mail, Store, WifiOff } from 'lucide-react';
 import type { TranslationStrings } from '../i18n';
 import { isSupabaseConfigured } from '../lib/supabaseClient';
 import type { Language } from '../types';
@@ -26,6 +26,20 @@ export function AuthView({
   const [password, setPassword] = useState('');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [isBrowserOnline, setIsBrowserOnline] = useState<boolean>(() =>
+    typeof navigator === 'undefined' ? true : navigator.onLine !== false
+  );
+
+  useEffect(() => {
+    const onOnline = () => setIsBrowserOnline(true);
+    const onOffline = () => setIsBrowserOnline(false);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+    return () => {
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+    };
+  }, []);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -128,6 +142,20 @@ export function AuthView({
               {t.signUpTab}
             </button>
           </div>
+
+          {!isBrowserOnline && isSupabaseConfigured && (
+            <div
+              role="status"
+              className="flex items-start gap-2.5 px-4 py-3 text-xs font-medium text-amber-900 bg-amber-50 border border-amber-200 rounded-lg"
+            >
+              <WifiOff className="w-4 h-4 text-amber-700 mt-0.5 shrink-0" aria-hidden="true" />
+              <span>
+                {lang === 'ur'
+                  ? 'نیا لاگ ان یا اکاؤنٹ بنانے کے لیے انٹرنیٹ کنکشن ضروری ہے۔ پہلے سے لاگ ان شدہ دکانیں آف لائن کام کر سکتی ہیں۔'
+                  : 'Internet connection is required for sign-in or creating a new store. Previously signed-in stores continue to work offline.'}
+              </span>
+            </div>
+          )}
 
           {errorMsg && (
             <div

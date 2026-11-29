@@ -48,7 +48,14 @@ import type {
   Vendor,
 } from '../types';
 import { deterministicDemoUuid, generateUuid } from './idUtils';
-import { idbSetItem } from './indexedDbStore';
+import {
+  idbGetItem,
+  idbGetItemDetailed,
+  idbRemoveItem,
+  idbSetItem,
+  idbSetItemDetailed,
+  isIndexedDbAvailable,
+} from './indexedDbStore';
 import {
   classifyEmployeePin,
   DEMO_PIN_HASHES,
@@ -72,6 +79,9 @@ import { normalizeSellingUnit, roundQuantity } from './unitUtils';
 
 async function getSupabaseAccessToken(forceRefresh = false): Promise<string | null> {
   if (!isSupabaseConfigured || !supabase) return null;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return null;
+  }
   try {
     if (forceRefresh) {
       const { data: refreshed } = await supabase.auth.refreshSession();
@@ -363,6 +373,7 @@ export interface ShopkeeperWorkspaceData {
     role: Employee['role'];
     expiresAt: string;
   } | null;
+  localUpdatedAt?: string;
 }
 
 interface StoredLocalAccount {
@@ -376,6 +387,88 @@ const LOCAL_ACCOUNTS_KEY = 'khaas_pos_local_accounts_v1';
 const LOCAL_SESSION_KEY = 'khaas_pos_local_session_v1';
 const LOCAL_SUBSCRIPTIONS_KEY = 'khaas_pos_subscriptions_v1';
 export const OFFLINE_QUEUE_KEY = 'netra_offline_queue';
+export const OFFLINE_AUTH_CONTEXT_KEY = 'khaas_pos_offline_auth_context_v1';
+const IDB_QUEUE_MIGRATED_KEY = 'khaas_pos_idb_queue_migrated_v1';
+
+/**
+ * Bounded offline grace window (7 days from the last verified online login or
+ * `supabase.auth.getUser()` check). Prevents indefinite offline access when a
+ * store remains disconnected for weeks, while surviving normal multi-day outages
+ * and 1-hour JWT access-token expiration while offline.
+ */
+export const OFFLINE_AUTH_GRACE_MS = 7 * 24 * 60 * 60 * 1000;
+
+export interface CachedOfflineAuthContext {
+  user: ShopkeeperUser;
+  authenticatedOnlineAt: string;
+  offlineGraceUntilMs: number;
+  lastSessionExpiresAtMs: number | null;
+  hasRefreshToken: boolean;
+}
+
+export interface SupabaseAuthSessionLike {
+  access_token?: string;
+  refresh_token?: string;
+  expires_at?: number;
+  user?: {
+    id: string;
+    email?: string | null;
+    user_metadata?: Record<string, unknown>;
+  } | null;
+}
+
+export interface SupabaseAuthLike {
+  getSession: () => Promise<{
+    data: { session: SupabaseAuthSessionLike | null };
+    error: unknown;
+  }>;
+  getUser: () => Promise<{
+    data: {
+      user: {
+        id: string;
+        email?: string | null;
+        user_metadata?: Record<string, unknown>;
+      } | null;
+    };
+    error: unknown;
+  }>;
+  signInWithPassword: (creds: { email: string; password: string }) => Promise<{
+    data: {
+      user: {
+        id: string;
+        email?: string | null;
+        user_metadata?: Record<string, unknown>;
+      } | null;
+      session: SupabaseAuthSessionLike | null;
+    };
+    error: { message?: string; status?: number; name?: string } | null;
+  }>;
+  signUp: (params: {
+    email: string;
+    password: string;
+    options?: { data?: Record<string, unknown> };
+  }) => Promise<{
+    data: {
+      user: {
+        id: string;
+        email?: string | null;
+        user_metadata?: Record<string, unknown>;
+      } | null;
+      session: SupabaseAuthSessionLike | null;
+    };
+    error: { message?: string; status?: number; name?: string } | null;
+  }>;
+  signOut: (options?: { scope?: 'global' | 'local' | 'others' }) => Promise<{
+    error?: unknown;
+  }>;
+}
+
+export interface AuthRuntimeOverrides {
+  supabaseAuth?: SupabaseAuthLike | null;
+  isSupabaseConfigured?: boolean;
+  isOffline?: () => boolean;
+  nowMs?: () => number;
+}
 
 function userDataKey(userId: string): string {
   return `khaas_pos_workspace_${userId}_v1`;
@@ -394,32 +487,204 @@ export function isNetworkLossError(message: string): boolean {
     lower.includes('load failed') ||
     lower.includes('fetch failed') ||
     lower.includes('err_internet_disconnected') ||
+    lower.includes('err_network') ||
     lower.includes('econnrefused') ||
+    lower.includes('econnreset') ||
+    lower.includes('enotfound') ||
+    lower.includes('etimedout') ||
+    lower.includes('timed out') ||
     lower.includes('timeout') ||
-    lower.includes('offline')
+    lower.includes('aborted') ||
+    lower.includes('offline') ||
+    lower.includes('502 bad gateway') ||
+    lower.includes('503 service unavailable') ||
+    lower.includes('504 gateway timeout')
   );
 }
 
-export function getOfflineQueue(userId?: string): OfflineQueuedSale[] {
+export function isAuthNetworkError(err: unknown): boolean {
+  if (!err) return false;
+  if (typeof err === 'string') return isNetworkLossError(err);
+  const obj = err as {
+    name?: string;
+    message?: string;
+    status?: number;
+    code?: string;
+    __isAuthError?: boolean;
+  };
+  const name = String(obj.name || '');
+  const msg = String(obj.message || '');
+  const status = typeof obj.status === 'number' ? obj.status : undefined;
+  if (name === 'AuthRetryableFetchError' || name === 'AbortError') {
+    return true;
+  }
+  if (status === 0 || status === 408 || status === 502 || status === 503 || status === 504) {
+    return true;
+  }
+  if (isNetworkLossError(msg)) {
+    return true;
+  }
+  // If status is explicitly 400/401/403 or message indicates invalid/revoked auth, treat as genuine auth error
+  if (status === 400 || status === 401 || status === 403) {
+    return false;
+  }
+  return false;
+}
+
+let hydratedOfflineQueueCache: OfflineQueuedSale[] | null = null;
+const hydratedWorkspacesCache = new Map<string, ShopkeeperWorkspaceData>();
+
+function readLocalStorageQueue(): OfflineQueuedSale[] {
   try {
-    const raw = localStorage.getItem(OFFLINE_QUEUE_KEY);
+    const raw = globalThis.localStorage?.getItem(OFFLINE_QUEUE_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    const all = parsed as OfflineQueuedSale[];
-    return userId ? all.filter((item) => item.userId === userId) : all;
+    return Array.isArray(parsed) ? (parsed as OfflineQueuedSale[]) : [];
   } catch {
     return [];
   }
 }
 
-function saveOfflineQueue(queue: OfflineQueuedSale[]): void {
+function dedupeOfflineQueue(items: OfflineQueuedSale[]): OfflineQueuedSale[] {
+  const result: OfflineQueuedSale[] = [];
+  const seenIds = new Set<string>();
+  const seenRefs = new Set<string>();
+  const sorted = [...items].sort(
+    (a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime()
+  );
+  for (const item of sorted) {
+    if (!item || !item.id || !item.order) continue;
+    if (seenIds.has(item.id)) continue;
+    const ref = item.order.clientTxRef;
+    if (ref && seenRefs.has(`${item.userId}:${ref}`)) continue;
+    seenIds.add(item.id);
+    if (ref) seenRefs.add(`${item.userId}:${ref}`);
+    result.push(item);
+  }
+  return result;
+}
+
+export async function getOfflineQueueAsync(
+  userId?: string
+): Promise<OfflineQueuedSale[]> {
+  const lsQueue = readLocalStorageQueue();
+  const idbRes = await idbGetItemDetailed<OfflineQueuedSale[]>(OFFLINE_QUEUE_KEY);
+  const migrated = await idbGetItem<boolean>(IDB_QUEUE_MIGRATED_KEY);
+
+  let resolved: OfflineQueuedSale[];
+  if (!migrated) {
+    const idbItems = Array.isArray(idbRes.value) ? idbRes.value : [];
+    resolved = dedupeOfflineQueue([...idbItems, ...lsQueue]);
+    if (resolved.length > 0 || idbRes.value !== null) {
+      await idbSetItemDetailed(OFFLINE_QUEUE_KEY, resolved);
+    }
+    await idbSetItem(IDB_QUEUE_MIGRATED_KEY, true);
+  } else if (Array.isArray(idbRes.value) && !idbRes.fromFallback) {
+    resolved = dedupeOfflineQueue(idbRes.value);
+  } else if (lsQueue.length > 0) {
+    resolved = dedupeOfflineQueue(lsQueue);
+    await idbSetItemDetailed(OFFLINE_QUEUE_KEY, resolved);
+  } else if (Array.isArray(idbRes.value)) {
+    resolved = dedupeOfflineQueue(idbRes.value);
+  } else {
+    resolved = [];
+  }
+
+  hydratedOfflineQueueCache = resolved;
   try {
-    localStorage.setItem(OFFLINE_QUEUE_KEY, JSON.stringify(queue));
+    globalThis.localStorage?.setItem(OFFLINE_QUEUE_KEY, JSON.stringify(resolved));
+  } catch {
+    // ignore storage quota errors; IndexedDB retains full queue
+  }
+
+  return userId ? resolved.filter((item) => item.userId === userId) : resolved;
+}
+
+export async function saveOfflineQueueAsync(
+  queue: OfflineQueuedSale[]
+): Promise<{
+  ok: boolean;
+  backend: 'indexeddb' | 'localstorage_fallback' | 'none';
+  error?: string;
+}> {
+  const cleanQueue = dedupeOfflineQueue(queue);
+  hydratedOfflineQueueCache = cleanQueue;
+
+  let lsOk = false;
+  try {
+    if (globalThis.localStorage) {
+      globalThis.localStorage.setItem(OFFLINE_QUEUE_KEY, JSON.stringify(cleanQueue));
+      lsOk = true;
+    }
+  } catch {
+    // ignore quota error if IndexedDB succeeds
+  }
+
+  const idbRes = await idbSetItemDetailed(OFFLINE_QUEUE_KEY, cleanQueue);
+  if (idbRes.ok) {
+    void idbSetItem(IDB_QUEUE_MIGRATED_KEY, true);
+    return idbRes;
+  }
+  if (lsOk) {
+    return { ok: true, backend: 'localstorage_fallback', error: idbRes.error };
+  }
+  return {
+    ok: false,
+    backend: 'none',
+    error: idbRes.error || 'Unable to persist offline queue to IndexedDB or localStorage.',
+  };
+}
+
+export async function enqueueOfflineSaleAsync(item: OfflineQueuedSale): Promise<{
+  queue: OfflineQueuedSale[];
+  persisted: boolean;
+  error?: string;
+}> {
+  const current = await getOfflineQueueAsync();
+  const isDuplicate = current.some(
+    (q) =>
+      q.id === item.id ||
+      (item.order.clientTxRef &&
+        q.order.clientTxRef &&
+        q.userId === item.userId &&
+        q.order.clientTxRef === item.order.clientTxRef)
+  );
+  const next = isDuplicate
+    ? current
+    : [
+        ...current,
+        { ...item, localUpdatedAt: item.localUpdatedAt || new Date().toISOString() },
+      ];
+  const saveRes = await saveOfflineQueueAsync(next);
+  return {
+    queue: next.filter((q) => q.userId === item.userId),
+    persisted: saveRes.ok,
+    error: saveRes.error,
+  };
+}
+
+export function getOfflineQueue(userId?: string): OfflineQueuedSale[] {
+  const lsQueue = readLocalStorageQueue();
+  const source =
+    isIndexedDbAvailable() && hydratedOfflineQueueCache !== null
+      ? hydratedOfflineQueueCache
+      : lsQueue.length > 0
+      ? lsQueue
+      : hydratedOfflineQueueCache ?? [];
+  return userId ? source.filter((item) => item.userId === userId) : source;
+}
+
+function saveOfflineQueue(queue: OfflineQueuedSale[]): void {
+  const cleanQueue = dedupeOfflineQueue(queue);
+  hydratedOfflineQueueCache = cleanQueue;
+  try {
+    globalThis.localStorage?.setItem(OFFLINE_QUEUE_KEY, JSON.stringify(cleanQueue));
   } catch {
     // ignore storage quota errors
   }
-  void idbSetItem(OFFLINE_QUEUE_KEY, queue);
+  void idbSetItemDetailed(OFFLINE_QUEUE_KEY, cleanQueue).then((res) => {
+    if (res.ok) void idbSetItem(IDB_QUEUE_MIGRATED_KEY, true);
+  });
 }
 
 export function enqueueOfflineSale(item: OfflineQueuedSale): OfflineQueuedSale[] {
@@ -429,6 +694,7 @@ export function enqueueOfflineSale(item: OfflineQueuedSale): OfflineQueuedSale[]
       q.id === item.id ||
       (item.order.clientTxRef &&
         q.order.clientTxRef &&
+        q.userId === item.userId &&
         q.order.clientTxRef === item.order.clientTxRef)
   );
   const next = isDuplicate
@@ -619,16 +885,12 @@ function normalizeEmployeeRecord(raw: unknown, userId?: string): Employee {
 }
 
 async function migrateLegacyLocalPins(userId: string): Promise<void> {
-  try {
-    const raw = localStorage.getItem(userDataKey(userId));
-    if (!raw) return;
-    const parsed = JSON.parse(raw) as Omit<
-      Partial<ShopkeeperWorkspaceData>,
-      'employees'
-    > & {
+  const migrateEmployeesPayload = async (
+    parsed: Omit<Partial<ShopkeeperWorkspaceData>, 'employees'> & {
       employees?: Array<Record<string, unknown>>;
-    };
-    if (!Array.isArray(parsed.employees)) return;
+    }
+  ) => {
+    if (!Array.isArray(parsed.employees)) return { changed: false, payload: parsed };
     const isDemo = userId === 'demo-shopkeeper-1';
     let changed = false;
     const migrated = await Promise.all(
@@ -657,68 +919,235 @@ async function migrateLegacyLocalPins(userId: string): Promise<void> {
         };
       })
     );
-    if (changed) {
-      localStorage.setItem(
-        userDataKey(userId),
-        JSON.stringify({ ...parsed, employees: migrated })
-      );
+    return {
+      changed,
+      payload: { ...parsed, employees: migrated },
+    };
+  };
+
+  try {
+    const raw = globalThis.localStorage?.getItem(userDataKey(userId));
+    if (raw) {
+      const parsed = JSON.parse(raw) as Omit<
+        Partial<ShopkeeperWorkspaceData>,
+        'employees'
+      > & {
+        employees?: Array<Record<string, unknown>>;
+      };
+      const res = await migrateEmployeesPayload(parsed);
+      if (res.changed) {
+        try {
+          globalThis.localStorage?.setItem(
+            userDataKey(userId),
+            JSON.stringify(res.payload)
+          );
+        } catch {
+          // ignore
+        }
+      }
     }
   } catch {
-    // ignore migration errors on corrupted storage
+    // ignore migration errors on corrupted localStorage
+  }
+
+  try {
+    const idbRaw = await idbGetItem<
+      Omit<Partial<ShopkeeperWorkspaceData>, 'employees'> & {
+        employees?: Array<Record<string, unknown>>;
+      }
+    >(userDataKey(userId));
+    if (idbRaw) {
+      const res = await migrateEmployeesPayload(idbRaw);
+      if (res.changed) {
+        await idbSetItem(userDataKey(userId), res.payload);
+      }
+    }
+  } catch {
+    // ignore migration errors on corrupted IndexedDB
   }
 }
 
-function loadLocalWorkspace(userId: string, shopName?: string): ShopkeeperWorkspaceData {
+function normalizeParsedWorkspace(
+  parsed: Partial<ShopkeeperWorkspaceData>,
+  userId: string,
+  shopName?: string
+): ShopkeeperWorkspaceData {
+  const isDemo = userId === 'demo-shopkeeper-1';
+  const fallbackEmployees: Employee[] = isDemo
+    ? createInitialEmployees().map((emp) => ({
+        ...emp,
+        id: `${userId.slice(0, 8)}-${emp.id}`,
+      }))
+    : [];
+  const fallbackCustomers = isDemo
+    ? createInitialCustomers().map((c) => ({
+        ...c,
+        id: deterministicDemoUuid(userId, c.id),
+      }))
+    : [];
+  const fallbackExpenses = isDemo
+    ? createInitialExpenses().map((exp) => ({
+        ...exp,
+        id: deterministicDemoUuid(userId, exp.id),
+      }))
+    : [];
+  const normalizedProducts = (parsed.products ?? []).map((p) => ({
+    ...p,
+    sellingUnit: normalizeSellingUnit(p.sellingUnit),
+    stock: roundQuantity(Number(p.stock ?? 0)),
+  }));
+  const normalizedEmployees = Array.isArray(parsed.employees)
+    ? parsed.employees.length > 0
+      ? parsed.employees.map((emp) => normalizeEmployeeRecord(emp, userId))
+      : fallbackEmployees
+    : fallbackEmployees;
+  return {
+    products: normalizedProducts,
+    orders: parsed.orders ?? [],
+    udhaarCustomers: parsed.udhaarCustomers ?? [],
+    udhaarEntries: parsed.udhaarEntries ?? [],
+    vendors: parsed.vendors ?? [],
+    purchases: parsed.purchases ?? [],
+    inventoryAdjustments: parsed.inventoryAdjustments ?? [],
+    customers: parsed.customers ?? fallbackCustomers,
+    employees: normalizedEmployees,
+    expenses: parsed.expenses ?? fallbackExpenses,
+    storeSettings:
+      parsed.storeSettings ?? createDefaultStoreSettings(shopName || 'Khaas Retail'),
+    localUpdatedAt:
+      typeof parsed.localUpdatedAt === 'string' ? parsed.localUpdatedAt : undefined,
+  };
+}
+
+function readWorkspaceFromLocalStorage(
+  userId: string,
+  shopName?: string
+): ShopkeeperWorkspaceData | null {
   try {
-    const raw = localStorage.getItem(userDataKey(userId));
-    if (raw) {
-      const parsed = JSON.parse(raw) as Partial<ShopkeeperWorkspaceData>;
-      const isDemo = userId === 'demo-shopkeeper-1';
-      const fallbackEmployees: Employee[] = isDemo
-        ? createInitialEmployees().map((emp) => ({
-            ...emp,
-            id: `${userId.slice(0, 8)}-${emp.id}`,
-          }))
-        : [];
-      const fallbackCustomers = isDemo
-        ? createInitialCustomers().map((c) => ({
-            ...c,
-            id: deterministicDemoUuid(userId, c.id),
-          }))
-        : [];
-      const fallbackExpenses = isDemo
-        ? createInitialExpenses().map((exp) => ({
-            ...exp,
-            id: deterministicDemoUuid(userId, exp.id),
-          }))
-        : [];
-      const normalizedProducts = (parsed.products ?? []).map((p) => ({
-        ...p,
-        sellingUnit: normalizeSellingUnit(p.sellingUnit),
-        stock: roundQuantity(Number(p.stock ?? 0)),
-      }));
-      const normalizedEmployees = Array.isArray(parsed.employees)
-        ? parsed.employees.length > 0
-          ? parsed.employees.map((emp) => normalizeEmployeeRecord(emp, userId))
-          : fallbackEmployees
-        : fallbackEmployees;
-      return {
-        products: normalizedProducts,
-        orders: parsed.orders ?? [],
-        udhaarCustomers: parsed.udhaarCustomers ?? [],
-        udhaarEntries: parsed.udhaarEntries ?? [],
-        vendors: parsed.vendors ?? [],
-        purchases: parsed.purchases ?? [],
-        inventoryAdjustments: parsed.inventoryAdjustments ?? [],
-        customers: parsed.customers ?? fallbackCustomers,
-        employees: normalizedEmployees,
-        expenses: parsed.expenses ?? fallbackExpenses,
-        storeSettings:
-          parsed.storeSettings ?? createDefaultStoreSettings(shopName || 'Khaas Retail'),
-      };
+    const raw = globalThis.localStorage?.getItem(userDataKey(userId));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<ShopkeeperWorkspaceData>;
+    if (!parsed || typeof parsed !== 'object') return null;
+    return normalizeParsedWorkspace(parsed, userId, shopName);
+  } catch {
+    return null;
+  }
+}
+
+function sanitizeWorkspaceSnapshot(
+  data: ShopkeeperWorkspaceData
+): ShopkeeperWorkspaceData {
+  const sanitizedEmployees: Employee[] = (data.employees ?? []).map((emp) => ({
+    ...(stripPlaintextPin(emp as unknown as Record<string, unknown>) as unknown as Employee),
+    pinHash: emp.pinHash ?? '',
+    hasPin: Boolean(emp.hasPin || emp.pinHash),
+  }));
+  return {
+    ...data,
+    employees: sanitizedEmployees,
+    localUpdatedAt: data.localUpdatedAt || new Date().toISOString(),
+  };
+}
+
+export async function saveLocalWorkspaceAsync(
+  userId: string,
+  data: ShopkeeperWorkspaceData
+): Promise<{
+  ok: boolean;
+  backend: 'indexeddb' | 'localstorage_fallback' | 'none';
+  error?: string;
+}> {
+  const snapshot = sanitizeWorkspaceSnapshot({
+    ...data,
+    localUpdatedAt: new Date().toISOString(),
+  });
+  hydratedWorkspacesCache.set(userId, snapshot);
+
+  let lsOk = false;
+  try {
+    if (globalThis.localStorage) {
+      globalThis.localStorage.setItem(userDataKey(userId), JSON.stringify(snapshot));
+      globalThis.localStorage.setItem(
+        offlineProductsCacheKey(userId),
+        JSON.stringify(snapshot.products)
+      );
+      lsOk = true;
     }
   } catch {
-    // ignore
+    // ignore localStorage quota errors; IndexedDB retains full snapshot
+  }
+
+  const idbRes = await idbSetItemDetailed(userDataKey(userId), snapshot);
+  if (idbRes.ok) {
+    return idbRes;
+  }
+  if (lsOk) {
+    return { ok: true, backend: 'localstorage_fallback', error: idbRes.error };
+  }
+  return {
+    ok: false,
+    backend: 'none',
+    error: idbRes.error || 'Unable to persist workspace locally.',
+  };
+}
+
+export async function loadLocalWorkspaceAsync(
+  userId: string,
+  shopName?: string
+): Promise<ShopkeeperWorkspaceData> {
+  const idbRes = await idbGetItemDetailed<Partial<ShopkeeperWorkspaceData>>(
+    userDataKey(userId)
+  );
+  const idbNorm =
+    idbRes.value && typeof idbRes.value === 'object'
+      ? normalizeParsedWorkspace(idbRes.value, userId, shopName)
+      : null;
+  const lsNorm = readWorkspaceFromLocalStorage(userId, shopName);
+
+  let chosen: ShopkeeperWorkspaceData | null = null;
+  if (idbNorm && lsNorm) {
+    const idbTs = idbNorm.localUpdatedAt ? Date.parse(idbNorm.localUpdatedAt) : 0;
+    const lsTs = lsNorm.localUpdatedAt ? Date.parse(lsNorm.localUpdatedAt) : 0;
+    if (idbTs > 0 && lsTs > 0) {
+      chosen = idbTs >= lsTs ? idbNorm : lsNorm;
+    } else if (idbTs > 0) {
+      chosen = idbNorm;
+    } else if (lsTs > 0) {
+      chosen = lsNorm;
+    } else {
+      // Pre-Phase-0 compatibility: preserve whichever has at least as many orders/records
+      const idbWeight = idbNorm.orders.length * 10 + idbNorm.products.length;
+      const lsWeight = lsNorm.orders.length * 10 + lsNorm.products.length;
+      chosen = lsWeight > idbWeight ? lsNorm : idbNorm;
+    }
+  } else {
+    chosen = idbNorm ?? lsNorm;
+  }
+
+  if (chosen) {
+    hydratedWorkspacesCache.set(userId, chosen);
+    // Migrate localStorage-only or newer data cleanly into IndexedDB without duplicating records
+    if (!idbNorm || chosen === lsNorm) {
+      await idbSetItemDetailed(userDataKey(userId), sanitizeWorkspaceSnapshot(chosen));
+    }
+    return chosen;
+  }
+
+  const isDemo = userId === 'demo-shopkeeper-1';
+  const starter = buildStarterWorkspace(userId, isDemo, shopName);
+  await saveLocalWorkspaceAsync(userId, starter);
+  return starter;
+}
+
+function loadLocalWorkspace(userId: string, shopName?: string): ShopkeeperWorkspaceData {
+  const fromLs = readWorkspaceFromLocalStorage(userId, shopName);
+  if (fromLs) {
+    hydratedWorkspacesCache.set(userId, fromLs);
+    return fromLs;
+  }
+  const fromMemory = hydratedWorkspacesCache.get(userId);
+  if (fromMemory) {
+    return fromMemory;
   }
   const isDemo = userId === 'demo-shopkeeper-1';
   const starter = buildStarterWorkspace(userId, isDemo, shopName);
@@ -727,77 +1156,321 @@ function loadLocalWorkspace(userId: string, shopName?: string): ShopkeeperWorksp
 }
 
 function saveLocalWorkspace(userId: string, data: ShopkeeperWorkspaceData): void {
-  const sanitizedEmployees = (data.employees ?? []).map((emp) => ({
-    ...stripPlaintextPin(emp as unknown as Record<string, unknown>),
-    pinHash: emp.pinHash ?? '',
-    hasPin: Boolean(emp.hasPin || emp.pinHash),
-  }));
-  const snapshot = {
+  const snapshot = sanitizeWorkspaceSnapshot({
     ...data,
-    employees: sanitizedEmployees,
-  };
+    localUpdatedAt: new Date().toISOString(),
+  });
+  hydratedWorkspacesCache.set(userId, snapshot);
   try {
-    localStorage.setItem(userDataKey(userId), JSON.stringify(snapshot));
-    localStorage.setItem(
+    globalThis.localStorage?.setItem(userDataKey(userId), JSON.stringify(snapshot));
+    globalThis.localStorage?.setItem(
       offlineProductsCacheKey(userId),
-      JSON.stringify(data.products)
+      JSON.stringify(snapshot.products)
     );
   } catch {
     // ignore
   }
-  void idbSetItem(userDataKey(userId), snapshot);
+  void idbSetItemDetailed(userDataKey(userId), snapshot);
 }
 
 // ---------- Auth API ----------
 
-export async function getActiveShopkeeper(): Promise<ShopkeeperUser | null> {
-  if (isSupabaseConfigured && supabase) {
-    const { data, error } = await supabase.auth.getSession();
-    if (error || !data.session?.user) return null;
-
-    // Ensure the cached JWT is still valid against Supabase Auth
-    const { data: userData, error: userErr } = await supabase.auth.getUser();
-    if (userErr || !userData.user) {
-      await supabase.auth.signOut().catch(() => undefined);
+function readOfflineAuthContextSync(): CachedOfflineAuthContext | null {
+  try {
+    const raw = globalThis.localStorage?.getItem(OFFLINE_AUTH_CONTEXT_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<CachedOfflineAuthContext>;
+    if (!parsed?.user?.id || typeof parsed.offlineGraceUntilMs !== 'number') {
       return null;
     }
-
-    const u = userData.user;
-    return {
-      id: u.id,
-      email: u.email ?? '',
-      shopName: (u.user_metadata?.shop_name as string) || 'Khaas Retail',
-    };
-  }
-
-  try {
-    const raw = localStorage.getItem(LOCAL_SESSION_KEY);
-    if (!raw) return null;
-    return JSON.parse(raw) as ShopkeeperUser;
+    return parsed as CachedOfflineAuthContext;
   } catch {
     return null;
   }
 }
 
-export async function signInShopkeeper(
+export async function loadOfflineAuthContext(): Promise<CachedOfflineAuthContext | null> {
+  const idbVal = await idbGetItem<CachedOfflineAuthContext>(OFFLINE_AUTH_CONTEXT_KEY);
+  if (idbVal?.user?.id && typeof idbVal.offlineGraceUntilMs === 'number') {
+    return idbVal;
+  }
+  const lsVal = readOfflineAuthContextSync();
+  if (lsVal) {
+    await idbSetItemDetailed(OFFLINE_AUTH_CONTEXT_KEY, lsVal);
+    return lsVal;
+  }
+  return null;
+}
+
+export async function saveOfflineAuthContext(
+  user: ShopkeeperUser,
+  session?: SupabaseAuthSessionLike | null,
+  nowMs = Date.now()
+): Promise<void> {
+  const context: CachedOfflineAuthContext = {
+    user: {
+      id: user.id,
+      email: user.email,
+      shopName: user.shopName,
+    },
+    authenticatedOnlineAt: new Date(nowMs).toISOString(),
+    offlineGraceUntilMs: nowMs + OFFLINE_AUTH_GRACE_MS,
+    lastSessionExpiresAtMs:
+      typeof session?.expires_at === 'number' ? session.expires_at * 1000 : null,
+    hasRefreshToken: Boolean(session?.refresh_token),
+  };
+  try {
+    globalThis.localStorage?.setItem(OFFLINE_AUTH_CONTEXT_KEY, JSON.stringify(context));
+  } catch {
+    // ignore localStorage errors; IndexedDB stores context
+  }
+  await idbSetItemDetailed(OFFLINE_AUTH_CONTEXT_KEY, context);
+}
+
+export async function clearOfflineAuthContext(): Promise<void> {
+  try {
+    globalThis.localStorage?.removeItem(OFFLINE_AUTH_CONTEXT_KEY);
+  } catch {
+    // ignore
+  }
+  await idbRemoveItem(OFFLINE_AUTH_CONTEXT_KEY);
+}
+
+export async function resolveActiveShopkeeper(
+  overrides?: AuthRuntimeOverrides
+): Promise<ShopkeeperUser | null> {
+  const useSupabase =
+    overrides?.isSupabaseConfigured !== undefined
+      ? overrides.isSupabaseConfigured
+      : isSupabaseConfigured;
+  const authClient =
+    overrides?.supabaseAuth !== undefined
+      ? overrides.supabaseAuth
+      : supabase?.auth ?? null;
+  const now = overrides?.nowMs ? overrides.nowMs() : Date.now();
+  const offlineNow = overrides?.isOffline
+    ? overrides.isOffline()
+    : typeof navigator !== 'undefined' && navigator.onLine === false;
+
+  if (useSupabase && authClient) {
+    const cachedCtx = await loadOfflineAuthContext();
+
+    let sessionData: { session: SupabaseAuthSessionLike | null } = { session: null };
+    let sessionErr: unknown = null;
+    try {
+      const res = await authClient.getSession();
+      sessionData = res.data ?? { session: null };
+      sessionErr = res.error ?? null;
+    } catch (err) {
+      sessionErr = err;
+    }
+
+    const session = sessionData.session;
+
+    // Genuine invalid/revoked refresh session error -> clear local auth state immediately
+    if (sessionErr && !isAuthNetworkError(sessionErr)) {
+      await clearOfflineAuthContext();
+      await authClient.signOut({ scope: 'local' }).catch(() => undefined);
+      return null;
+    }
+
+    // Offline startup path: never auto-sign-out due to absence of internet
+    if (offlineNow) {
+      if (session?.user) {
+        const sessionUser: ShopkeeperUser = {
+          id: session.user.id,
+          email: session.user.email ?? cachedCtx?.user.email ?? '',
+          shopName:
+            (session.user.user_metadata?.shop_name as string) ||
+            cachedCtx?.user.shopName ||
+            'Khaas Retail',
+        };
+        if (cachedCtx && cachedCtx.user.id === session.user.id) {
+          return now <= cachedCtx.offlineGraceUntilMs ? sessionUser : null;
+        }
+        // Pre-Phase-0 session without cached grace context: allow only while JWT is unexpired
+        const jwtExpMs =
+          typeof session.expires_at === 'number' ? session.expires_at * 1000 : 0;
+        if (jwtExpMs === 0 || jwtExpMs > now) {
+          return sessionUser;
+        }
+        return null;
+      }
+
+      // If 1h JWT expired overnight offline, GoTrueClient.getSession() may return null + retryable fetch error
+      if (
+        cachedCtx &&
+        cachedCtx.hasRefreshToken &&
+        now <= cachedCtx.offlineGraceUntilMs
+      ) {
+        return cachedCtx.user;
+      }
+      return null;
+    }
+
+    // Online startup path
+    if (!session?.user) {
+      // If getSession() failed with a transient network error while a bounded cached context exists, honor grace period
+      if (
+        sessionErr &&
+        isAuthNetworkError(sessionErr) &&
+        cachedCtx &&
+        cachedCtx.hasRefreshToken &&
+        now <= cachedCtx.offlineGraceUntilMs
+      ) {
+        return cachedCtx.user;
+      }
+      if (!sessionErr && cachedCtx) {
+        await clearOfflineAuthContext();
+      }
+      return null;
+    }
+
+    // Verify cached JWT against Supabase Auth when online
+    let userData: {
+      user: {
+        id: string;
+        email?: string | null;
+        user_metadata?: Record<string, unknown>;
+      } | null;
+    } = { user: null };
+    let userErr: unknown = null;
+    try {
+      const res = await authClient.getUser();
+      userData = res.data ?? { user: null };
+      userErr = res.error ?? null;
+    } catch (err) {
+      userErr = err;
+    }
+
+    if (userErr || !userData.user) {
+      if (isAuthNetworkError(userErr)) {
+        // Network timeout / unreachable Supabase during startup must NOT log out an authenticated user
+        const sessionUser: ShopkeeperUser = {
+          id: session.user.id,
+          email: session.user.email ?? cachedCtx?.user.email ?? '',
+          shopName:
+            (session.user.user_metadata?.shop_name as string) ||
+            cachedCtx?.user.shopName ||
+            'Khaas Retail',
+        };
+        if (cachedCtx && cachedCtx.user.id === session.user.id) {
+          return now <= cachedCtx.offlineGraceUntilMs ? sessionUser : null;
+        }
+        const jwtExpMs =
+          typeof session.expires_at === 'number' ? session.expires_at * 1000 : 0;
+        if (jwtExpMs === 0 || jwtExpMs > now) {
+          return sessionUser;
+        }
+        return null;
+      }
+
+      // Genuine invalid/revoked session (401/403/invalid_jwt/user_not_found) -> revoke local access
+      await clearOfflineAuthContext();
+      await authClient.signOut({ scope: 'local' }).catch(() => undefined);
+      return null;
+    }
+
+    const u = userData.user;
+    const verifiedUser: ShopkeeperUser = {
+      id: u.id,
+      email: u.email ?? '',
+      shopName: (u.user_metadata?.shop_name as string) || 'Khaas Retail',
+    };
+    await saveOfflineAuthContext(verifiedUser, session, now);
+    return verifiedUser;
+  }
+
+  // Local-only mode (when Supabase is not configured)
+  const fromIdb = await idbGetItem<ShopkeeperUser>(LOCAL_SESSION_KEY);
+  if (fromIdb?.id) {
+    return fromIdb;
+  }
+  try {
+    const raw = globalThis.localStorage?.getItem(LOCAL_SESSION_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as ShopkeeperUser;
+    if (parsed?.id) {
+      await idbSetItemDetailed(LOCAL_SESSION_KEY, parsed);
+      return parsed;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export async function getActiveShopkeeper(): Promise<ShopkeeperUser | null> {
+  return resolveActiveShopkeeper();
+}
+
+export async function signInShopkeeperWithRuntime(
   email: string,
-  password: string
+  password: string,
+  overrides?: AuthRuntimeOverrides
 ): Promise<ShopkeeperUser> {
   const normalizedEmail = email.trim().toLowerCase();
+  const useSupabase =
+    overrides?.isSupabaseConfigured !== undefined
+      ? overrides.isSupabaseConfigured
+      : isSupabaseConfigured;
+  const authClient =
+    overrides?.supabaseAuth !== undefined
+      ? overrides.supabaseAuth
+      : supabase?.auth ?? null;
+  const now = overrides?.nowMs ? overrides.nowMs() : Date.now();
+  const offlineNow = overrides?.isOffline
+    ? overrides.isOffline()
+    : typeof navigator !== 'undefined' && navigator.onLine === false;
 
-  if (isSupabaseConfigured && supabase) {
-    const { data, error } = await supabase.auth.signInWithPassword({
-      email: normalizedEmail,
-      password,
-    });
-    if (error || !data.user) {
-      throw new Error(error?.message || 'Invalid email or password.');
+  if (useSupabase && authClient) {
+    if (offlineNow) {
+      throw new Error(
+        'Internet connection is required for sign-in. Offline mode only works for an already signed-in store.'
+      );
     }
-    return {
+    let data: {
+      user: {
+        id: string;
+        email?: string | null;
+        user_metadata?: Record<string, unknown>;
+      } | null;
+      session: SupabaseAuthSessionLike | null;
+    };
+    let error: { message?: string; status?: number; name?: string } | null = null;
+    try {
+      const res = await authClient.signInWithPassword({
+        email: normalizedEmail,
+        password,
+      });
+      data = res.data;
+      error = res.error;
+    } catch (err) {
+      if (isAuthNetworkError(err)) {
+        throw new Error(
+          'Internet connection is required to sign in. Please check your connection and try again.'
+        );
+      }
+      throw err;
+    }
+    if (error) {
+      if (isAuthNetworkError(error)) {
+        throw new Error(
+          'Internet connection is required to sign in. Please check your connection and try again.'
+        );
+      }
+      throw new Error(error.message || 'Invalid email or password.');
+    }
+    if (!data?.user) {
+      throw new Error('Invalid email or password.');
+    }
+    const signedUser: ShopkeeperUser = {
       id: data.user.id,
       email: data.user.email ?? normalizedEmail,
       shopName: (data.user.user_metadata?.shop_name as string) || 'Khaas Retail',
     };
+    await saveOfflineAuthContext(signedUser, data.session, now);
+    return signedUser;
   }
 
   const accounts = loadLocalAccounts();
@@ -812,20 +1485,50 @@ export async function signInShopkeeper(
     email: found.email,
     shopName: found.shopName,
   };
-  localStorage.setItem(LOCAL_SESSION_KEY, JSON.stringify(sessionUser));
+  try {
+    globalThis.localStorage?.setItem(LOCAL_SESSION_KEY, JSON.stringify(sessionUser));
+  } catch {
+    // ignore
+  }
+  await idbSetItemDetailed(LOCAL_SESSION_KEY, sessionUser);
   return sessionUser;
 }
 
-export async function signUpShopkeeper(
+export async function signInShopkeeper(
+  email: string,
+  password: string
+): Promise<ShopkeeperUser> {
+  return signInShopkeeperWithRuntime(email, password);
+}
+
+export async function signUpShopkeeperWithRuntime(
   email: string,
   password: string,
-  shopName: string
+  shopName: string,
+  overrides?: AuthRuntimeOverrides
 ): Promise<ShopkeeperUser> {
   const normalizedEmail = email.trim().toLowerCase();
   const cleanShop = shopName.trim() || 'My POS Store';
+  const useSupabase =
+    overrides?.isSupabaseConfigured !== undefined
+      ? overrides.isSupabaseConfigured
+      : isSupabaseConfigured;
+  const authClient =
+    overrides?.supabaseAuth !== undefined
+      ? overrides.supabaseAuth
+      : supabase?.auth ?? null;
+  const now = overrides?.nowMs ? overrides.nowMs() : Date.now();
+  const offlineNow = overrides?.isOffline
+    ? overrides.isOffline()
+    : typeof navigator !== 'undefined' && navigator.onLine === false;
 
-  if (isSupabaseConfigured && supabase) {
-    const { data, error } = await supabase.auth.signUp({
+  if (useSupabase && authClient) {
+    if (offlineNow) {
+      throw new Error(
+        'Internet connection is required to create a new store account.'
+      );
+    }
+    const { data, error } = await authClient.signUp({
       email: normalizedEmail,
       password,
       options: {
@@ -833,7 +1536,7 @@ export async function signUpShopkeeper(
       },
     });
     if (error) {
-      throw new Error(error.message);
+      throw new Error(error.message || 'Account creation failed.');
     }
     if (!data.user) {
       throw new Error('Account creation failed. Please try again.');
@@ -843,11 +1546,13 @@ export async function signUpShopkeeper(
         'Check your email to confirm your account before signing in.'
       );
     }
-    return {
+    const signedUser: ShopkeeperUser = {
       id: data.user.id,
       email: data.user.email ?? normalizedEmail,
       shopName: cleanShop,
     };
+    await saveOfflineAuthContext(signedUser, data.session, now);
+    return signedUser;
   }
 
   const accounts = loadLocalAccounts();
@@ -867,23 +1572,67 @@ export async function signUpShopkeeper(
     email: newAccount.email,
     shopName: newAccount.shopName,
   };
-  localStorage.setItem(LOCAL_SESSION_KEY, JSON.stringify(sessionUser));
-
-  // Initialize starter catalog for the new private shopkeeper account
-  saveLocalWorkspace(newAccount.id, buildStarterWorkspace(newAccount.id, false, cleanShop));
-  return sessionUser;
-}
-
-export async function signOutShopkeeper(): Promise<void> {
-  if (isSupabaseConfigured && supabase) {
-    await supabase.auth.signOut();
-    return;
-  }
   try {
-    localStorage.removeItem(LOCAL_SESSION_KEY);
+    globalThis.localStorage?.setItem(LOCAL_SESSION_KEY, JSON.stringify(sessionUser));
   } catch {
     // ignore
   }
+  await idbSetItemDetailed(LOCAL_SESSION_KEY, sessionUser);
+
+  // Initialize starter catalog for the new private shopkeeper account
+  await saveLocalWorkspaceAsync(
+    newAccount.id,
+    buildStarterWorkspace(newAccount.id, false, cleanShop)
+  );
+  return sessionUser;
+}
+
+export async function signUpShopkeeper(
+  email: string,
+  password: string,
+  shopName: string
+): Promise<ShopkeeperUser> {
+  return signUpShopkeeperWithRuntime(email, password, shopName);
+}
+
+export async function signOutShopkeeperWithRuntime(
+  overrides?: AuthRuntimeOverrides
+): Promise<void> {
+  const useSupabase =
+    overrides?.isSupabaseConfigured !== undefined
+      ? overrides.isSupabaseConfigured
+      : isSupabaseConfigured;
+  const authClient =
+    overrides?.supabaseAuth !== undefined
+      ? overrides.supabaseAuth
+      : supabase?.auth ?? null;
+
+  await clearOfflineAuthContext();
+
+  if (useSupabase && authClient) {
+    try {
+      await authClient.signOut();
+    } catch {
+      // ignore network failure during global signOut
+    }
+    // Always guarantee local session tokens are cleared even when offline
+    try {
+      await authClient.signOut({ scope: 'local' });
+    } catch {
+      // ignore
+    }
+  }
+
+  try {
+    globalThis.localStorage?.removeItem(LOCAL_SESSION_KEY);
+  } catch {
+    // ignore
+  }
+  await idbRemoveItem(LOCAL_SESSION_KEY);
+}
+
+export async function signOutShopkeeper(): Promise<void> {
+  return signOutShopkeeperWithRuntime();
 }
 
 // ---------- Data Sync API ----------
@@ -1792,13 +2541,78 @@ export async function fetchWorkspaceData(
     const localEmpById = new Map(localEmployees.map((e) => [e.id, e]));
     return cloudEmployees.map((mapped) => {
       const cachedEmp = localEmpById.get(mapped.id);
+      const cachedHash = cachedEmp?.pinHash ?? '';
+      const canCarryHash =
+        Boolean(cachedHash) &&
+        !mapped.isDemoFixturePin &&
+        mapped.hasPin &&
+        (allowDemoFixturePins || !isDemoFixturePinHash(cachedHash));
       return {
         ...mapped,
+        pinHash: mapped.pinHash || (canCarryHash ? cachedHash : ''),
         branchId: mapped.branchId ?? cachedEmp?.branchId,
         shiftAssignment: mapped.shiftAssignment ?? cachedEmp?.shiftAssignment,
         customPermissions: mapped.customPermissions ?? cachedEmp?.customPermissions,
       };
     });
+  };
+
+  const mergePendingQueueIntoWorkspace = (
+    base: ShopkeeperWorkspaceData,
+    pendingQueue: OfflineQueuedSale[]
+  ): ShopkeeperWorkspaceData => {
+    if (pendingQueue.length === 0) return base;
+    let nextOrders = [...base.orders];
+    let nextProducts = [...base.products];
+    const nextUdhaarCustomers = [...base.udhaarCustomers];
+    let nextUdhaarEntries = [...base.udhaarEntries];
+    let nextCustomers = [...base.customers];
+
+    const existingOrderIds = new Set(nextOrders.map((o) => o.id));
+    const existingClientRefs = new Set(
+      nextOrders.map((o) => o.clientTxRef).filter((r): r is string => Boolean(r))
+    );
+    const existingEntryIds = new Set(nextUdhaarEntries.map((e) => e.id));
+
+    for (const qItem of pendingQueue) {
+      const ref = qItem.order.clientTxRef;
+      const alreadyPresent =
+        existingOrderIds.has(qItem.order.id) ||
+        (Boolean(ref) && existingClientRefs.has(ref!));
+      if (!alreadyPresent) {
+        nextOrders = [...nextOrders, qItem.order];
+        existingOrderIds.add(qItem.order.id);
+        if (ref) existingClientRefs.add(ref);
+      }
+      if (qItem.updatedProducts.length > 0 && !alreadyPresent) {
+        const qProdMap = new Map(qItem.updatedProducts.map((p) => [p.id, p]));
+        nextProducts = nextProducts.map((p) => qProdMap.get(p.id) ?? p);
+      }
+      if (
+        qItem.newUdhaarCustomer &&
+        !nextUdhaarCustomers.some((c) => c.id === qItem.newUdhaarCustomer!.id)
+      ) {
+        nextUdhaarCustomers.unshift(qItem.newUdhaarCustomer);
+      }
+      if (qItem.newUdhaarEntry && !existingEntryIds.has(qItem.newUdhaarEntry.id)) {
+        nextUdhaarEntries = [...nextUdhaarEntries, qItem.newUdhaarEntry];
+        existingEntryIds.add(qItem.newUdhaarEntry.id);
+      }
+      if (qItem.updatedCustomer) {
+        nextCustomers = nextCustomers.map((c) =>
+          c.id === qItem.updatedCustomer!.id ? qItem.updatedCustomer! : c
+        );
+      }
+    }
+
+    return {
+      ...base,
+      orders: nextOrders,
+      products: nextProducts,
+      udhaarCustomers: nextUdhaarCustomers,
+      udhaarEntries: nextUdhaarEntries,
+      customers: nextCustomers,
+    };
   };
 
   const logWorkspaceDiagnostic = (
@@ -1903,7 +2717,7 @@ export async function fetchWorkspaceData(
           .maybeSingle(),
       ]);
 
-      const localCached = loadLocalWorkspace(userId, shopName);
+      const localCached = await loadLocalWorkspaceAsync(userId, shopName);
 
       if (!empRes.error && empRes.data) {
         resolvedCloudEmployees = mergeEmployeeLocalMeta(
@@ -2059,41 +2873,32 @@ export async function fetchWorkspaceData(
       }
 
       // Merge any pending offline queued sales onto fetched cloud state so nothing disappears before sync
-      const pendingQueue = getOfflineQueue(userId);
-      if (pendingQueue.length > 0) {
-        const existingOrderIds = new Set(orders.map((o) => o.id));
-        const existingEntryIds = new Set(udhaarEntries.map((e) => e.id));
-        for (const qItem of pendingQueue) {
-          if (!existingOrderIds.has(qItem.order.id)) {
-            orders = [...orders, qItem.order];
-            existingOrderIds.add(qItem.order.id);
-          }
-          if (qItem.updatedProducts.length > 0) {
-            const qProdMap = new Map(qItem.updatedProducts.map((p) => [p.id, p]));
-            products = products.map((p) => qProdMap.get(p.id) ?? p);
-          }
-          if (
-            qItem.newUdhaarCustomer &&
-            !udhaarCustomers.some((c) => c.id === qItem.newUdhaarCustomer!.id)
-          ) {
-            udhaarCustomers.unshift(qItem.newUdhaarCustomer);
-          }
-          if (qItem.newUdhaarEntry && !existingEntryIds.has(qItem.newUdhaarEntry.id)) {
-            udhaarEntries = [...udhaarEntries, qItem.newUdhaarEntry];
-            existingEntryIds.add(qItem.newUdhaarEntry.id);
-          }
-          if (qItem.updatedCustomer) {
-            customers = customers.map((c) =>
-              c.id === qItem.updatedCustomer!.id ? qItem.updatedCustomer! : c
-            );
-          }
-        }
-      }
+      const pendingQueue = await getOfflineQueueAsync(userId);
+      const mergedWithQueue = mergePendingQueueIntoWorkspace(
+        {
+          products,
+          orders,
+          udhaarCustomers,
+          udhaarEntries,
+          vendors,
+          purchases,
+          inventoryAdjustments,
+          customers,
+          employees,
+          expenses,
+          storeSettings,
+        },
+        pendingQueue
+      );
+      products = mergedWithQueue.products;
+      orders = mergedWithQueue.orders;
+      udhaarEntries = mergedWithQueue.udhaarEntries;
+      customers = mergedWithQueue.customers;
 
       const workspace: ShopkeeperWorkspaceData = {
         products,
         orders,
-        udhaarCustomers,
+        udhaarCustomers: mergedWithQueue.udhaarCustomers,
         udhaarEntries,
         vendors,
         purchases,
@@ -2108,10 +2913,10 @@ export async function fetchWorkspaceData(
         employeesSource: resolvedEmployeesSource,
         employeeFallbackReason,
       };
-      saveLocalWorkspace(userId, {
+      await saveLocalWorkspaceAsync(userId, {
         products,
         orders,
-        udhaarCustomers,
+        udhaarCustomers: mergedWithQueue.udhaarCustomers,
         udhaarEntries,
         vendors,
         purchases,
@@ -2126,7 +2931,11 @@ export async function fetchWorkspaceData(
       });
       return workspace;
     } catch (err) {
-      const localFallback = loadLocalWorkspace(userId, shopName);
+      const pendingQueue = await getOfflineQueueAsync(userId);
+      const localFallback = mergePendingQueueIntoWorkspace(
+        await loadLocalWorkspaceAsync(userId, shopName),
+        pendingQueue
+      );
       const errMsg =
         err instanceof Error ? err.message : 'Unable to reach Supabase.';
       const offlineErr = isNetworkLossError(errMsg) || browserOffline;
@@ -2158,8 +2967,13 @@ export async function fetchWorkspaceData(
     }
   }
 
+  const pendingQueue = await getOfflineQueueAsync(userId);
+  const localOnlyBase = mergePendingQueueIntoWorkspace(
+    await loadLocalWorkspaceAsync(userId, shopName),
+    pendingQueue
+  );
   const localOnlyWs: ShopkeeperWorkspaceData = {
-    ...loadLocalWorkspace(userId, shopName),
+    ...localOnlyBase,
     cloudSyncError: null,
     isOffline: browserOffline,
     employeesSource: isSupabaseConfigured ? 'local_storage_fallback' : 'local_mode',
@@ -2371,45 +3185,72 @@ async function pushOrderBundleToSupabase(
   }
 }
 
-export async function insertOrderRecord(
+export interface OrderInsertResult {
+  syncError: string | null;
+  queuedOffline: boolean;
+  persistedLocally: boolean;
+  persistenceError?: string;
+}
+
+export interface OrderInsertRuntimeOverrides {
+  isOffline?: () => boolean;
+  isSupabaseConfigured?: boolean;
+  pushOrderBundle?: typeof pushOrderBundleToSupabase;
+}
+
+export async function insertOrderRecordWithRuntime(
   userId: string,
   order: OrderRecord,
   updatedProducts: Product[],
   newUdhaarEntry?: UdhaarEntry,
   updatedCustomer?: Customer,
-  newUdhaarCustomer?: UdhaarCustomer
-): Promise<{ syncError: string | null; queuedOffline: boolean }> {
-  const ws = loadLocalWorkspace(userId);
-  ws.orders = [...ws.orders, order];
-  ws.products = updatedProducts;
-  if (newUdhaarCustomer) {
-    const khataExists = ws.udhaarCustomers.some(
-      (c) => c.id === newUdhaarCustomer.id
-    );
-    ws.udhaarCustomers = khataExists
-      ? ws.udhaarCustomers.map((c) =>
-          c.id === newUdhaarCustomer.id ? newUdhaarCustomer : c
-        )
-      : [newUdhaarCustomer, ...ws.udhaarCustomers];
+  newUdhaarCustomer?: UdhaarCustomer,
+  overrides?: OrderInsertRuntimeOverrides
+): Promise<OrderInsertResult> {
+  const ws = await loadLocalWorkspaceAsync(userId);
+  const alreadyStored = ws.orders.some(
+    (o) =>
+      o.id === order.id ||
+      (Boolean(order.clientTxRef) && o.clientTxRef === order.clientTxRef)
+  );
+  if (!alreadyStored) {
+    ws.orders = [...ws.orders, order];
+    ws.products = updatedProducts;
+    if (newUdhaarCustomer) {
+      const khataExists = ws.udhaarCustomers.some(
+        (c) => c.id === newUdhaarCustomer.id
+      );
+      ws.udhaarCustomers = khataExists
+        ? ws.udhaarCustomers.map((c) =>
+            c.id === newUdhaarCustomer.id ? newUdhaarCustomer : c
+          )
+        : [newUdhaarCustomer, ...ws.udhaarCustomers];
+    }
+    if (newUdhaarEntry && !ws.udhaarEntries.some((e) => e.id === newUdhaarEntry.id)) {
+      ws.udhaarEntries = [...ws.udhaarEntries, newUdhaarEntry];
+    }
+    if (updatedCustomer) {
+      const custExists = ws.customers.some((c) => c.id === updatedCustomer.id);
+      ws.customers = custExists
+        ? ws.customers.map((c) =>
+            c.id === updatedCustomer.id ? updatedCustomer : c
+          )
+        : [updatedCustomer, ...ws.customers];
+    }
   }
-  if (newUdhaarEntry) {
-    ws.udhaarEntries = [...ws.udhaarEntries, newUdhaarEntry];
-  }
-  if (updatedCustomer) {
-    const custExists = ws.customers.some((c) => c.id === updatedCustomer.id);
-    ws.customers = custExists
-      ? ws.customers.map((c) =>
-          c.id === updatedCustomer.id ? updatedCustomer : c
-        )
-      : [updatedCustomer, ...ws.customers];
-  }
-  saveLocalWorkspace(userId, ws);
+  const wsSaveRes = await saveLocalWorkspaceAsync(userId, ws);
 
-  const browserOffline =
-    typeof navigator !== 'undefined' && navigator.onLine === false;
+  const browserOffline = overrides?.isOffline
+    ? overrides.isOffline()
+    : typeof navigator !== 'undefined' && navigator.onLine === false;
+  const useSupabase =
+    overrides?.isSupabaseConfigured !== undefined
+      ? overrides.isSupabaseConfigured
+      : isSupabaseConfigured;
+  const pushFn = overrides?.pushOrderBundle ?? pushOrderBundleToSupabase;
 
   if (browserOffline) {
-    enqueueOfflineSale({
+    const queueRes = await enqueueOfflineSaleAsync({
       id: order.id,
       userId,
       createdAt: order.createdAt,
@@ -2419,11 +3260,19 @@ export async function insertOrderRecord(
       newUdhaarEntry,
       updatedCustomer,
     });
-    return { syncError: null, queuedOffline: true };
+    const persistedLocally = wsSaveRes.ok && queueRes.persisted;
+    return {
+      syncError: null,
+      queuedOffline: true,
+      persistedLocally,
+      persistenceError: persistedLocally
+        ? undefined
+        : queueRes.error || wsSaveRes.error || 'Failed to persist offline sale locally.',
+    };
   }
 
-  if (isSupabaseConfigured && supabase) {
-    const res = await pushOrderBundleToSupabase(
+  if (useSupabase && (overrides?.pushOrderBundle || supabase)) {
+    const res = await pushFn(
       userId,
       order,
       updatedProducts,
@@ -2432,7 +3281,7 @@ export async function insertOrderRecord(
       newUdhaarCustomer
     );
     if (res.networkFailure) {
-      enqueueOfflineSale({
+      const queueRes = await enqueueOfflineSaleAsync({
         id: order.id,
         userId,
         createdAt: order.createdAt,
@@ -2442,14 +3291,50 @@ export async function insertOrderRecord(
         newUdhaarEntry,
         updatedCustomer,
       });
-      return { syncError: null, queuedOffline: true };
+      const persistedLocally = wsSaveRes.ok && queueRes.persisted;
+      return {
+        syncError: null,
+        queuedOffline: true,
+        persistedLocally,
+        persistenceError: persistedLocally
+          ? undefined
+          : queueRes.error || wsSaveRes.error || 'Failed to persist offline sale locally.',
+      };
     }
     if (res.error) {
-      return { syncError: res.error, queuedOffline: false };
+      return {
+        syncError: res.error,
+        queuedOffline: false,
+        persistedLocally: wsSaveRes.ok,
+        persistenceError: wsSaveRes.ok ? undefined : wsSaveRes.error,
+      };
     }
   }
 
-  return { syncError: null, queuedOffline: false };
+  return {
+    syncError: null,
+    queuedOffline: false,
+    persistedLocally: wsSaveRes.ok,
+    persistenceError: wsSaveRes.ok ? undefined : wsSaveRes.error,
+  };
+}
+
+export async function insertOrderRecord(
+  userId: string,
+  order: OrderRecord,
+  updatedProducts: Product[],
+  newUdhaarEntry?: UdhaarEntry,
+  updatedCustomer?: Customer,
+  newUdhaarCustomer?: UdhaarCustomer
+): Promise<OrderInsertResult> {
+  return insertOrderRecordWithRuntime(
+    userId,
+    order,
+    updatedProducts,
+    newUdhaarEntry,
+    updatedCustomer,
+    newUdhaarCustomer
+  );
 }
 
 export async function updateOrderReturnRecord(
@@ -2526,142 +3411,271 @@ export async function updateOrderReturnRecord(
   return null;
 }
 
-export async function syncOfflineQueue(userId: string): Promise<{
+export interface SyncOfflineQueueResult {
   syncedCount: number;
   remainingCount: number;
   syncError: string | null;
   offlineStill: boolean;
   events: SyncHistoryEntry[];
+}
+
+export interface SyncRuntimeOverrides {
+  isOffline?: () => boolean;
+  isSupabaseConfigured?: boolean;
+  checkExistingCloudOrder?: (
+    userId: string,
+    order: OrderRecord
+  ) => Promise<{
+    exists: boolean;
+    networkFailure: boolean;
+    error: string | null;
+  }>;
+  pushOrderBundle?: typeof pushOrderBundleToSupabase;
+}
+
+const activeOfflineSyncByUser = new Map<string, Promise<SyncOfflineQueueResult>>();
+
+async function defaultCheckExistingCloudOrder(
+  userId: string,
+  order: OrderRecord
+): Promise<{
+  exists: boolean;
+  networkFailure: boolean;
+  error: string | null;
 }> {
-  const allQueue = getOfflineQueue();
-  const userQueue = allQueue
-    .filter((item) => item.userId === userId)
-    .sort(
-      (a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime()
-    );
-  const events: SyncHistoryEntry[] = [];
-
-  if (userQueue.length === 0) {
-    return {
-      syncedCount: 0,
-      remainingCount: 0,
-      syncError: null,
-      offlineStill: false,
-      events,
-    };
+  if (!supabase) {
+    return { exists: false, networkFailure: false, error: null };
   }
-
-  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-    return {
-      syncedCount: 0,
-      remainingCount: userQueue.length,
-      syncError: null,
-      offlineStill: true,
-      events,
-    };
-  }
-
-  if (!isSupabaseConfigured || !supabase) {
-    const otherUsers = allQueue.filter((item) => item.userId !== userId);
-    saveOfflineQueue(otherUsers);
-    events.push({
-      id: generateUuid(),
-      actionType: 'sale_sync',
-      summary: `Synced ${userQueue.length} offline order(s) to IndexedDB/local ledger`,
-      status: 'synced',
-      detail: 'Local/offline-first workspace committed cleanly.',
-      createdAt: new Date().toISOString(),
-    });
-    return {
-      syncedCount: userQueue.length,
-      remainingCount: 0,
-      syncError: null,
-      offlineStill: false,
-      events,
-    };
-  }
-
-  const syncedIds = new Set<string>();
-  let lastError: string | null = null;
-  let offlineStill = false;
-
-  for (const item of userQueue) {
-    // Duplicate transaction check: if order ID already exists in cloud, skip stock delta to prevent double deduction
-    const { data: existingCloudOrder, error: checkErr } = await supabase
+  try {
+    const { data: existingById, error: checkErr } = await supabase
       .from('orders')
       .select('id, created_at')
-      .eq('id', item.order.id)
+      .eq('id', order.id)
       .eq('user_id', userId)
       .maybeSingle();
 
-    if (checkErr && isNetworkLossError(checkErr.message)) {
-      offlineStill = true;
-      break;
+    if (checkErr) {
+      return {
+        exists: false,
+        networkFailure: isNetworkLossError(checkErr.message),
+        error: checkErr.message,
+      };
+    }
+    if (existingById?.id) {
+      return { exists: true, networkFailure: false, error: null };
     }
 
-    if (existingCloudOrder?.id) {
+    if (order.clientTxRef) {
+      const { data: existingByRef, error: refErr } = await supabase
+        .from('orders')
+        .select('id')
+        .eq('client_tx_ref', order.clientTxRef)
+        .eq('user_id', userId)
+        .maybeSingle();
+
+      if (refErr && !isMissingColumnError(refErr.message)) {
+        return {
+          exists: false,
+          networkFailure: isNetworkLossError(refErr.message),
+          error: refErr.message,
+        };
+      }
+      if (existingByRef?.id) {
+        return { exists: true, networkFailure: false, error: null };
+      }
+    }
+
+    return { exists: false, networkFailure: false, error: null };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Network error';
+    return {
+      exists: false,
+      networkFailure: isNetworkLossError(msg) || true,
+      error: msg,
+    };
+  }
+}
+
+export async function syncOfflineQueueWithRuntime(
+  userId: string,
+  overrides?: SyncRuntimeOverrides
+): Promise<SyncOfflineQueueResult> {
+  const existingInFlight = activeOfflineSyncByUser.get(userId);
+  if (existingInFlight) {
+    return existingInFlight;
+  }
+
+  const runSync = async (): Promise<SyncOfflineQueueResult> => {
+    const allQueue = await getOfflineQueueAsync();
+    const userQueue = allQueue
+      .filter((item) => item.userId === userId)
+      .sort(
+        (a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime()
+      );
+    const events: SyncHistoryEntry[] = [];
+
+    if (userQueue.length === 0) {
+      return {
+        syncedCount: 0,
+        remainingCount: 0,
+        syncError: null,
+        offlineStill: false,
+        events,
+      };
+    }
+
+    const browserOffline = overrides?.isOffline
+      ? overrides.isOffline()
+      : typeof navigator !== 'undefined' && navigator.onLine === false;
+
+    if (browserOffline) {
+      return {
+        syncedCount: 0,
+        remainingCount: userQueue.length,
+        syncError: null,
+        offlineStill: true,
+        events,
+      };
+    }
+
+    const useSupabase =
+      overrides?.isSupabaseConfigured !== undefined
+        ? overrides.isSupabaseConfigured
+        : isSupabaseConfigured;
+
+    if (!useSupabase || (!overrides?.pushOrderBundle && !supabase)) {
+      const processedIds = new Set(userQueue.map((item) => item.id));
+      const latestQueue = await getOfflineQueueAsync();
+      const remainingQueue = latestQueue.filter(
+        (item) => !processedIds.has(item.id)
+      );
+      await saveOfflineQueueAsync(remainingQueue);
+      events.push({
+        id: generateUuid(),
+        actionType: 'sale_sync',
+        summary: `Synced ${userQueue.length} offline order(s) to IndexedDB/local ledger`,
+        status: 'synced',
+        detail: 'Local/offline-first workspace committed cleanly.',
+        createdAt: new Date().toISOString(),
+      });
+      return {
+        syncedCount: userQueue.length,
+        remainingCount: remainingQueue.filter((item) => item.userId === userId).length,
+        syncError: null,
+        offlineStill: false,
+        events,
+      };
+    }
+
+    const checkCloud =
+      overrides?.checkExistingCloudOrder ?? defaultCheckExistingCloudOrder;
+    const pushBundle = overrides?.pushOrderBundle ?? pushOrderBundleToSupabase;
+
+    const syncedIds = new Set<string>();
+    let lastError: string | null = null;
+    let offlineStill = false;
+
+    for (const item of userQueue) {
+      // Duplicate transaction check: if order ID or clientTxRef already exists in cloud, skip stock delta to prevent double deduction
+      const dupCheck = await checkCloud(userId, item.order);
+
+      if (dupCheck.networkFailure) {
+        offlineStill = true;
+        break;
+      }
+
+      if (dupCheck.error && !dupCheck.exists) {
+        lastError = dupCheck.error;
+        events.push({
+          id: generateUuid(),
+          actionType: 'sync_error',
+          summary: `Failed to verify ${item.order.receiptNumber}`,
+          status: 'failed',
+          detail: dupCheck.error,
+          createdAt: new Date().toISOString(),
+        });
+        break;
+      }
+
+      if (dupCheck.exists) {
+        syncedIds.add(item.id);
+        events.push({
+          id: generateUuid(),
+          actionType: 'conflict_detected',
+          summary: `Skipped duplicate order ${item.order.receiptNumber}`,
+          status: 'conflict',
+          detail: 'Order already exists in cloud; preserved existing cloud record without double stock deduction.',
+          createdAt: new Date().toISOString(),
+        });
+        continue;
+      }
+
+      const res = await pushBundle(
+        userId,
+        item.order,
+        item.updatedProducts,
+        item.newUdhaarEntry,
+        item.updatedCustomer,
+        item.newUdhaarCustomer
+      );
+
+      if (res.networkFailure) {
+        offlineStill = true;
+        break;
+      }
+      if (res.error) {
+        lastError = res.error;
+        events.push({
+          id: generateUuid(),
+          actionType: 'sync_error',
+          summary: `Failed to sync ${item.order.receiptNumber}`,
+          status: 'failed',
+          detail: res.error,
+          createdAt: new Date().toISOString(),
+        });
+        break;
+      }
+
       syncedIds.add(item.id);
       events.push({
         id: generateUuid(),
-        actionType: 'conflict_detected',
-        summary: `Skipped duplicate order ${item.order.receiptNumber}`,
-        status: 'conflict',
-        detail: 'Order already exists in cloud; preserved newer cloud record without double stock deduction.',
+        actionType: 'sale_sync',
+        summary: `Synced ${item.order.receiptNumber}`,
+        status: 'synced',
+        detail: `Order total Rs. ${Math.round(item.order.total)} persisted to cloud.`,
         createdAt: new Date().toISOString(),
       });
-      continue;
     }
 
-    const res = await pushOrderBundleToSupabase(
-      userId,
-      item.order,
-      item.updatedProducts,
-      item.newUdhaarEntry,
-      item.updatedCustomer,
-      item.newUdhaarCustomer
-    );
-
-    if (res.networkFailure) {
-      offlineStill = true;
-      break;
-    }
-    if (res.error) {
-      lastError = res.error;
-      events.push({
-        id: generateUuid(),
-        actionType: 'sync_error',
-        summary: `Failed to sync ${item.order.receiptNumber}`,
-        status: 'failed',
-        detail: res.error,
-        createdAt: new Date().toISOString(),
-      });
-      break;
+    let remainingForUser = userQueue.length;
+    if (syncedIds.size > 0) {
+      // Re-read queue before filtering so concurrent offline sales created mid-sync are never lost
+      const latestQueue = await getOfflineQueueAsync();
+      const updatedQueue = latestQueue.filter((item) => !syncedIds.has(item.id));
+      await saveOfflineQueueAsync(updatedQueue);
+      remainingForUser = updatedQueue.filter((item) => item.userId === userId).length;
     }
 
-    syncedIds.add(item.id);
-    events.push({
-      id: generateUuid(),
-      actionType: 'sale_sync',
-      summary: `Synced ${item.order.receiptNumber}`,
-      status: 'synced',
-      detail: `Order total Rs. ${Math.round(item.order.total)} persisted to cloud.`,
-      createdAt: new Date().toISOString(),
-    });
-  }
-
-  if (syncedIds.size > 0) {
-    const updatedQueue = allQueue.filter((item) => !syncedIds.has(item.id));
-    saveOfflineQueue(updatedQueue);
-  }
-
-  const remainingForUser = userQueue.length - syncedIds.size;
-  return {
-    syncedCount: syncedIds.size,
-    remainingCount: remainingForUser,
-    syncError: lastError,
-    offlineStill,
-    events,
+    return {
+      syncedCount: syncedIds.size,
+      remainingCount: remainingForUser,
+      syncError: lastError,
+      offlineStill,
+      events,
+    };
   };
+
+  const promise = runSync().finally(() => {
+    activeOfflineSyncByUser.delete(userId);
+  });
+  activeOfflineSyncByUser.set(userId, promise);
+  return promise;
+}
+
+export async function syncOfflineQueue(
+  userId: string
+): Promise<SyncOfflineQueueResult> {
+  return syncOfflineQueueWithRuntime(userId);
 }
 
 export async function insertUdhaarCustomerRecord(
@@ -3129,6 +4143,33 @@ export interface VerifyStaffPinResult {
   error?: string;
 }
 
+async function cacheVerifiedEmployeePinHash(
+  userId: string,
+  employeeId: string,
+  cleanPin: string
+): Promise<void> {
+  try {
+    const ws = await loadLocalWorkspaceAsync(userId);
+    const idx = ws.employees.findIndex((e) => e.id === employeeId);
+    if (idx === -1) return;
+    const target = ws.employees[idx];
+    if (
+      target.pinHash &&
+      !isDemoFixturePinHash(target.pinHash) &&
+      (await verifyPinHashAsync(cleanPin, target.pinHash))
+    ) {
+      return;
+    }
+    const nextHash = await hashPinAsync(cleanPin);
+    ws.employees = ws.employees.map((e) =>
+      e.id === employeeId ? { ...e, pinHash: nextHash, hasPin: true } : e
+    );
+    await saveLocalWorkspaceAsync(userId, ws);
+  } catch {
+    // non-fatal local PIN cache failure
+  }
+}
+
 export async function verifyStaffPinRecord(
   userId: string,
   pin: string,
@@ -3161,6 +4202,7 @@ export async function verifyStaffPinRecord(
           const data = (await resp.json().catch(() => ({}))) as VerifyStaffPinResult;
           if (resp.ok && data.ok && data.token && data.employeeId && data.role) {
             setStaffSessionHeaderToken(data.token);
+            await cacheVerifiedEmployeePinHash(userId, data.employeeId, cleanPin);
             return data;
           }
           return { ok: false, error: data.error || 'Invalid or inactive staff PIN.' };
@@ -3170,61 +4212,93 @@ export async function verifyStaffPinRecord(
       }
     }
 
-    const { data, error } = await supabase.rpc('verify_staff_pin', {
-      p_pin: cleanPin,
-      p_employee_id: targetEmployeeId ?? null,
-    });
-    if (error && /PGRST202|Could not find the function/i.test(error.message)) {
-      const empLookup = await fetchEmployeesWithSchemaFallback(supabase, userId, {
-        employeeId: targetEmployeeId,
-        activeOnly: true,
+    let fellBackToOfflineDueToNetwork = false;
+    try {
+      const { data, error } = await supabase.rpc('verify_staff_pin', {
+        p_pin: cleanPin,
+        p_employee_id: targetEmployeeId ?? null,
       });
-      for (const row of empLookup.data ?? []) {
-        const storedHash = typeof row.pin_hash === 'string' ? row.pin_hash.trim() : '';
-        const storedPinCode = typeof row.pin_code === 'string' ? row.pin_code.trim() : '';
-        const hashCandidate = storedHash.startsWith('pbkdf2_sha256$')
-          ? storedHash
-          : storedPinCode.startsWith('pbkdf2_sha256$')
-          ? storedPinCode
-          : '';
-        const matched = hashCandidate
-          ? await verifyPinHashAsync(cleanPin, hashCandidate)
-          : isValidPinFormat(storedPinCode) && storedPinCode === cleanPin;
-        if (matched) {
-          const token = `sbz_local_${String(row.role)}_${Date.now()}_${Math.random()
-            .toString(36)
-            .slice(2, 10)}`;
-          const expiresAt = new Date(Date.now() + 12 * 60 * 60 * 1000).toISOString();
-          setStaffSessionHeaderToken(token);
-          return {
-            ok: true,
-            token,
-            employeeId: String(row.id),
-            role: row.role as Employee['role'],
-            expiresAt,
-          };
+      if (error && /PGRST202|Could not find the function/i.test(error.message)) {
+        const empLookup = await fetchEmployeesWithSchemaFallback(supabase, userId, {
+          employeeId: targetEmployeeId,
+          activeOnly: true,
+        });
+        if (empLookup.error && isNetworkLossError(empLookup.error.message)) {
+          fellBackToOfflineDueToNetwork = true;
+        } else {
+          for (const row of empLookup.data ?? []) {
+            const storedHash = typeof row.pin_hash === 'string' ? row.pin_hash.trim() : '';
+            const storedPinCode = typeof row.pin_code === 'string' ? row.pin_code.trim() : '';
+            const hashCandidate = storedHash.startsWith('pbkdf2_sha256$')
+              ? storedHash
+              : storedPinCode.startsWith('pbkdf2_sha256$')
+              ? storedPinCode
+              : '';
+            const matched = hashCandidate
+              ? await verifyPinHashAsync(cleanPin, hashCandidate)
+              : isValidPinFormat(storedPinCode) && storedPinCode === cleanPin;
+            if (matched) {
+              const token = `sbz_local_${String(row.role)}_${Date.now()}_${Math.random()
+                .toString(36)
+                .slice(2, 10)}`;
+              const expiresAt = new Date(Date.now() + 12 * 60 * 60 * 1000).toISOString();
+              setStaffSessionHeaderToken(token);
+              await cacheVerifiedEmployeePinHash(userId, String(row.id), cleanPin);
+              return {
+                ok: true,
+                token,
+                employeeId: String(row.id),
+                role: row.role as Employee['role'],
+                expiresAt,
+              };
+            }
+          }
+          return { ok: false, error: 'Invalid or inactive staff PIN.' };
         }
+      } else if (error) {
+        if (isNetworkLossError(error.message)) {
+          fellBackToOfflineDueToNetwork = true;
+        } else {
+          return { ok: false, error: error.message };
+        }
+      } else {
+        const result = (data ?? {}) as VerifyStaffPinResult;
+        if (!result.ok || !result.token || !result.employeeId || !result.role) {
+          return { ok: false, error: result.error || 'Invalid or inactive staff PIN.' };
+        }
+        setStaffSessionHeaderToken(result.token);
+        await cacheVerifiedEmployeePinHash(userId, result.employeeId, cleanPin);
+        return result;
       }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      if (isNetworkLossError(msg) || !msg) {
+        fellBackToOfflineDueToNetwork = true;
+      } else {
+        return { ok: false, error: msg };
+      }
+    }
+
+    if (!fellBackToOfflineDueToNetwork) {
       return { ok: false, error: 'Invalid or inactive staff PIN.' };
     }
-    if (error) {
-      return { ok: false, error: error.message };
-    }
-    const result = (data ?? {}) as VerifyStaffPinResult;
-    if (!result.ok || !result.token || !result.employeeId || !result.role) {
-      return { ok: false, error: result.error || 'Invalid or inactive staff PIN.' };
-    }
-    setStaffSessionHeaderToken(result.token);
-    return result;
   }
 
   await migrateLegacyLocalPins(userId);
-  const ws = loadLocalWorkspace(userId);
+  const ws = await loadLocalWorkspaceAsync(userId);
+  const allowDemoPins = userId === 'demo-shopkeeper-1';
   const candidates = ws.employees.filter(
-    (e) => e.isActive && (!targetEmployeeId || e.id === targetEmployeeId)
+    (e) =>
+      e.isActive &&
+      (!targetEmployeeId || e.id === targetEmployeeId) &&
+      (allowDemoPins || !e.isDemoFixturePin)
   );
   for (const emp of candidates) {
-    if (await verifyPinHashAsync(cleanPin, emp.pinHash)) {
+    if (
+      emp.pinHash &&
+      (allowDemoPins || !isDemoFixturePinHash(emp.pinHash)) &&
+      (await verifyPinHashAsync(cleanPin, emp.pinHash))
+    ) {
       const token = `local_${emp.role}_${Date.now()}_${Math.random()
         .toString(36)
         .slice(2, 10)}`;
@@ -3264,11 +4338,12 @@ export async function setupInitialAdminRecord(
     return { ok: false, error: 'PIN must be exactly 4 numeric digits.' };
   }
 
-  const ws = loadLocalWorkspace(userId);
+  const ws = await loadLocalWorkspaceAsync(userId);
   const browserOffline =
     typeof navigator !== 'undefined' && navigator.onLine === false;
 
   if (isSupabaseConfigured && supabase && !browserOffline) {
+    const localAdminHash = await hashPinAsync(cleanPin);
     const accessToken = await getSupabaseAccessToken();
     if (accessToken && typeof fetch === 'function') {
       try {
@@ -3292,12 +4367,16 @@ export async function setupInitialAdminRecord(
             error?: string;
           };
           if (resp.ok && data.ok && data.employee && data.session) {
-            const createdEmp: Employee = { ...data.employee, pinHash: '', hasPin: true };
+            const createdEmp: Employee = {
+              ...data.employee,
+              pinHash: localAdminHash,
+              hasPin: true,
+            };
             const existsLocally = ws.employees.some((e) => e.id === createdEmp.id);
             ws.employees = existsLocally
               ? ws.employees.map((e) => (e.id === createdEmp.id ? createdEmp : e))
               : [...ws.employees, createdEmp];
-            saveLocalWorkspace(userId, ws);
+            await saveLocalWorkspaceAsync(userId, ws);
             setStaffSessionHeaderToken(data.session.token);
             return { ok: true, employee: createdEmp, session: data.session };
           }
@@ -3351,7 +4430,7 @@ export async function setupInitialAdminRecord(
         }
         return { ok: false, error: setErr.message };
       }
-      const pbkdf2Hash = await hashPinAsync(cleanPin);
+      const pbkdf2Hash = localAdminHash;
       let upErr: { code?: string; message: string } | null = null;
       if (liveLookup.supportsPinHashColumn) {
         const resUp = await supabase.from('employees').upsert(
@@ -3393,7 +4472,7 @@ export async function setupInitialAdminRecord(
         name: cleanName,
         phone: cleanPhone,
         role: 'admin',
-        pinHash: '',
+        pinHash: pbkdf2Hash,
         hasPin: true,
         isActive: true,
         createdAt,
@@ -3407,7 +4486,7 @@ export async function setupInitialAdminRecord(
       ws.employees = ws.employees.some((e) => e.id === targetId)
         ? ws.employees.map((e) => (e.id === targetId ? empRecord : e))
         : [...ws.employees, empRecord];
-      saveLocalWorkspace(userId, ws);
+      await saveLocalWorkspaceAsync(userId, ws);
       setStaffSessionHeaderToken(session.token);
       return { ok: true, employee: empRecord, session };
     }
@@ -3421,7 +4500,7 @@ export async function setupInitialAdminRecord(
       name: cleanName,
       phone: cleanPhone,
       role: 'admin',
-      pinHash: '',
+      pinHash: localAdminHash,
       hasPin: true,
       isActive: true,
       createdAt,
@@ -3435,7 +4514,7 @@ export async function setupInitialAdminRecord(
     ws.employees = ws.employees.some((e) => e.id === targetId)
       ? ws.employees.map((e) => (e.id === targetId ? empRecord : e))
       : [...ws.employees, empRecord];
-    saveLocalWorkspace(userId, ws);
+    await saveLocalWorkspaceAsync(userId, ws);
     setStaffSessionHeaderToken(session.token);
     return { ok: true, employee: empRecord, session };
   }
@@ -3468,7 +4547,7 @@ export async function setupInitialAdminRecord(
   ws.employees = existingUnpinnedAdmin
     ? ws.employees.map((e) => (e.id === targetId ? nextAdmin : e))
     : [...ws.employees, nextAdmin];
-  saveLocalWorkspace(userId, ws);
+  await saveLocalWorkspaceAsync(userId, ws);
 
   const session: StaffSessionInfo = {
     token: `local_admin_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`,
@@ -3502,7 +4581,7 @@ export async function saveEmployeeRecord(
     return { error: 'PIN must be exactly 4 numeric digits.' };
   }
 
-  const ws = loadLocalWorkspace(userId);
+  const ws = await loadLocalWorkspaceAsync(userId);
   const existing = ws.employees.find((e) => e.id === input.id);
   if (!existing && !cleanPin) {
     return { error: 'A 4-digit PIN is required for new staff members.' };
@@ -3524,7 +4603,7 @@ export async function saveEmployeeRecord(
     name: input.name.trim(),
     phone: input.phone.trim(),
     role: input.role,
-    pinHash: isSupabaseConfigured ? '' : nextPinHash,
+    pinHash: nextPinHash,
     hasPin: Boolean(existing?.hasPin || cleanPin || nextPinHash),
     isActive: input.isActive,
     branchId: input.branchId,
@@ -3566,7 +4645,7 @@ export async function saveEmployeeRecord(
           ws.employees = existing
             ? ws.employees.map((e) => (e.id === nextEmployee.id ? nextEmployee : e))
             : [...ws.employees, nextEmployee];
-          saveLocalWorkspace(userId, ws);
+          await saveLocalWorkspaceAsync(userId, ws);
           return { employee: nextEmployee, error: null };
         }
       } catch {
@@ -3640,7 +4719,7 @@ export async function saveEmployeeRecord(
   ws.employees = existing
     ? ws.employees.map((e) => (e.id === nextEmployee.id ? nextEmployee : e))
     : [...ws.employees, nextEmployee];
-  saveLocalWorkspace(userId, ws);
+  await saveLocalWorkspaceAsync(userId, ws);
   return { employee: nextEmployee, error: null };
 }
 
@@ -4024,7 +5103,7 @@ export async function deleteExpenseRecord(
 
 function loadLocalSubscriptions(): SubscriptionRecord[] {
   try {
-    const raw = localStorage.getItem(LOCAL_SUBSCRIPTIONS_KEY);
+    const raw = globalThis.localStorage?.getItem(LOCAL_SUBSCRIPTIONS_KEY);
     if (raw) {
       const parsed = JSON.parse(raw);
       if (Array.isArray(parsed)) return parsed as SubscriptionRecord[];
@@ -4035,12 +5114,42 @@ function loadLocalSubscriptions(): SubscriptionRecord[] {
   return [];
 }
 
+async function loadLocalSubscriptionsAsync(): Promise<SubscriptionRecord[]> {
+  const fromIdb = await idbGetItem<SubscriptionRecord[]>(LOCAL_SUBSCRIPTIONS_KEY);
+  if (Array.isArray(fromIdb) && fromIdb.length > 0) {
+    try {
+      globalThis.localStorage?.setItem(
+        LOCAL_SUBSCRIPTIONS_KEY,
+        JSON.stringify(fromIdb)
+      );
+    } catch {
+      // ignore
+    }
+    return fromIdb;
+  }
+  const fromLs = loadLocalSubscriptions();
+  if (fromLs.length > 0) {
+    await idbSetItemDetailed(LOCAL_SUBSCRIPTIONS_KEY, fromLs);
+  }
+  return fromLs;
+}
+
 function saveLocalSubscriptions(list: SubscriptionRecord[]): void {
   try {
-    localStorage.setItem(LOCAL_SUBSCRIPTIONS_KEY, JSON.stringify(list));
+    globalThis.localStorage?.setItem(LOCAL_SUBSCRIPTIONS_KEY, JSON.stringify(list));
   } catch {
     // ignore
   }
+  void idbSetItemDetailed(LOCAL_SUBSCRIPTIONS_KEY, list);
+}
+
+async function saveLocalSubscriptionsAsync(list: SubscriptionRecord[]): Promise<void> {
+  try {
+    globalThis.localStorage?.setItem(LOCAL_SUBSCRIPTIONS_KEY, JSON.stringify(list));
+  } catch {
+    // ignore
+  }
+  await idbSetItemDetailed(LOCAL_SUBSCRIPTIONS_KEY, list);
 }
 
 function createTrialSubscription(
@@ -4067,7 +5176,7 @@ export async function ensureUserSubscription(
   email: string,
   shopName?: string
 ): Promise<{ subscription: SubscriptionRecord; syncError: string | null }> {
-  const localSubs = loadLocalSubscriptions();
+  const localSubs = await loadLocalSubscriptionsAsync();
   const cached = localSubs.find((s) => s.userId === userId);
   const browserOffline =
     typeof navigator !== 'undefined' && navigator.onLine === false;
@@ -4082,7 +5191,7 @@ export async function ensureUserSubscription(
 
       if (error) {
         const fallback = cached ?? createTrialSubscription(userId, email, shopName);
-        if (!cached) saveLocalSubscriptions([...localSubs, fallback]);
+        if (!cached) await saveLocalSubscriptionsAsync([...localSubs, fallback]);
         return {
           subscription: fallback,
           syncError: isNetworkLossError(error.message) ? null : error.message,
@@ -4094,7 +5203,7 @@ export async function ensureUserSubscription(
         const nextLocal = localSubs.some((s) => s.userId === mapped.userId)
           ? localSubs.map((s) => (s.userId === mapped.userId ? mapped : s))
           : [...localSubs, mapped];
-        saveLocalSubscriptions(nextLocal);
+        await saveLocalSubscriptionsAsync(nextLocal);
         return { subscription: mapped, syncError: null };
       }
 
@@ -4112,14 +5221,14 @@ export async function ensureUserSubscription(
       });
 
       const nextLocal = [...localSubs.filter((s) => s.userId !== initial.userId), initial];
-      saveLocalSubscriptions(nextLocal);
+      await saveLocalSubscriptionsAsync(nextLocal);
       return {
         subscription: initial,
         syncError: insErr && !isNetworkLossError(insErr.message) ? insErr.message : null,
       };
     } catch (err) {
       const fallback = cached ?? createTrialSubscription(userId, email, shopName);
-      if (!cached) saveLocalSubscriptions([...localSubs, fallback]);
+      if (!cached) await saveLocalSubscriptionsAsync([...localSubs, fallback]);
       const msg = err instanceof Error ? err.message : '';
       return {
         subscription: fallback,
@@ -4130,7 +5239,7 @@ export async function ensureUserSubscription(
 
   const localRecord = cached ?? createTrialSubscription(userId, email, shopName);
   if (!cached) {
-    saveLocalSubscriptions([...localSubs, localRecord]);
+    await saveLocalSubscriptionsAsync([...localSubs, localRecord]);
   }
   return { subscription: localRecord, syncError: null };
 }
