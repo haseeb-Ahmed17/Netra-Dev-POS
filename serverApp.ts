@@ -33,6 +33,13 @@ import {
   registerExternalIntegrationRoutes,
   type ExternalIntegrationsEnvConfig,
 } from './serverExternalIntegrations';
+import {
+  SecurityAuthMemoryStore,
+  registerSecurityAuthRoutes,
+  type PasswordVerifierFn,
+  type SecurityAuthEnvConfig,
+  type SecurityEmailSenderFn,
+} from './serverSecurityAuth';
 
 function isRpcMissingError(message?: string | null): boolean {
   return /PGRST202|Could not find the function/i.test(message || '');
@@ -835,6 +842,11 @@ export interface CreatePosExpressAppOptions {
     req: Request,
     user: VerifiedSupabaseUser
   ) => Promise<{ role: EmployeeRole | null; employeeId: string | null }>;
+  securityStoreOverride?: SecurityAuthMemoryStore;
+  securityEnvOverride?: SecurityAuthEnvConfig;
+  securityEmailSenderOverride?: SecurityEmailSenderFn;
+  securityPasswordVerifierOverride?: PasswordVerifierFn;
+  securityNowMsOverride?: () => number;
 }
 
 export function createPosExpressApp(options?: CreatePosExpressAppOptions) {
@@ -2393,6 +2405,19 @@ export function createPosExpressApp(options?: CreatePosExpressAppOptions) {
     resolveStaff,
     env: options?.externalIntegrationsEnvOverride,
     fetchImpl: options?.externalFetchOverride,
+  });
+
+  registerSecurityAuthRoutes(app, {
+    adminSupabase,
+    supabaseUrl: SUPABASE_URL,
+    supabaseAnonKey: SUPABASE_ANON_KEY,
+    signingKey: SESSION_SIGNING_KEY,
+    memoryStore: options?.securityStoreOverride,
+    env: options?.securityEnvOverride,
+    emailSenderOverride: options?.securityEmailSenderOverride,
+    passwordVerifierOverride: options?.securityPasswordVerifierOverride,
+    nowMs: options?.securityNowMsOverride,
+    authenticateReq,
   });
 
   return app;

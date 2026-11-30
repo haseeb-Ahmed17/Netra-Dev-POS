@@ -1,6 +1,7 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { CheckCircle2, WifiOff, X } from 'lucide-react';
 import { AuditBackupView } from './components/AuditBackupView';
+import { AppPinLockModal } from './components/AppPinLockModal';
 import { AuthView } from './components/AuthView';
 import { BranchesView } from './components/BranchesView';
 import { CashDrawerView } from './components/CashDrawerView';
@@ -121,6 +122,19 @@ import {
   transitionOmnichannelOrderStatus,
 } from './lib/omnichannelOrders';
 import { hasConfiguredAdmin } from './lib/pinSecurity';
+import {
+  ApiUnavailableFallbackError,
+  applyVerifiedSupabaseSession,
+  clearAppPinUnlockedForSession,
+  fetchAccountSecuritySettings,
+  isAppPinUnlockedForSession,
+  loadAppPinState,
+  markAppPinUnlockedForSession,
+  readAppPinStateSync,
+  resendLogin2FaOtp,
+  startLoginWith2Fa,
+  verifyLogin2FaOtp,
+} from './lib/securityClient';
 import { generateUuid } from './lib/idUtils';
 import { canAccessTab, hasRolePermission, type RoleAction } from './lib/rbac';
 import {
@@ -155,6 +169,7 @@ import {
   formatWhatsAppStatementMessage,
 } from './lib/whatsappService';
 import type {
+  AccountSecuritySettingsSummary,
   AdjustmentType,
   AuditCategory,
   AuditLogEntry,
@@ -287,6 +302,17 @@ export default function App() {
   );
   const [showStaffModal, setShowStaffModal] = useState(false);
   const [isScreenLocked, setIsScreenLocked] = useState(false);
+  const [appPinState, setAppPinState] = useState<{
+    checkedUserId: string | null;
+    enabled: boolean;
+    version: number;
+    unlocked: boolean;
+  }>({
+    checkedUserId: null,
+    enabled: false,
+    version: 1,
+    unlocked: true,
+  });
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   const [cart, setCart] = useState<CartItem[]>([]);
@@ -342,6 +368,12 @@ export default function App() {
         subscription.status === 'suspended' ||
         subscription.status === 'blocked' ||
         new Date(subscription.expiresAt).getTime() <= Date.now())
+  );
+  const isAppPinLocked = Boolean(
+    user &&
+      appPinState.checkedUserId === user.id &&
+      appPinState.enabled &&
+      !appPinState.unlocked
   );
 
   useEffect(() => {
@@ -757,6 +789,72 @@ export default function App() {
     };
   }, [user, applyWorkspaceData, runOfflineSync]);
 
+  // Resolve Optional App PIN lock state on user change (supports offline 7-day cached launches)
+  useEffect(() => {
+    let active = true;
+    if (!user) {
+      setAppPinState({
+        checkedUserId: null,
+        enabled: false,
+        version: 1,
+        unlocked: true,
+      });
+      return;
+    }
+
+    const syncCached = readAppPinStateSync(user.id);
+    if (syncCached) {
+      const unlockedSync =
+        !syncCached.appPinEnabled ||
+        isAppPinUnlockedForSession(user.id, syncCached.appPinVersion);
+      setAppPinState({
+        checkedUserId: user.id,
+        enabled: Boolean(syncCached.appPinEnabled),
+        version: syncCached.appPinVersion,
+        unlocked: unlockedSync,
+      });
+    } else {
+      setAppPinState({
+        checkedUserId: user.id,
+        enabled: false,
+        version: 1,
+        unlocked: true,
+      });
+    }
+
+    void loadAppPinState(user.id).then((idbCached) => {
+      if (!active || !idbCached) return;
+      const unlockedIdb =
+        !idbCached.appPinEnabled ||
+        isAppPinUnlockedForSession(user.id, idbCached.appPinVersion);
+      setAppPinState({
+        checkedUserId: user.id,
+        enabled: Boolean(idbCached.appPinEnabled),
+        version: idbCached.appPinVersion,
+        unlocked: unlockedIdb,
+      });
+    });
+
+    void fetchAccountSecuritySettings(user.id).then((res) => {
+      if (!active) return;
+      if (res.ok && res.summary) {
+        const enabled = Boolean(res.summary.appPinEnabled);
+        const ver = Number(res.summary.appPinVersion) || 1;
+        const unlocked = !enabled || isAppPinUnlockedForSession(user.id, ver);
+        setAppPinState({
+          checkedUserId: user.id,
+          enabled,
+          version: ver,
+          unlocked,
+        });
+      }
+    });
+
+    return () => {
+      active = false;
+    };
+  }, [user]);
+
   // Verify explicit Super Admin role from server / DB on sign-in and whenever JWT refreshes
   useEffect(() => {
     let active = true;
@@ -921,9 +1019,48 @@ export default function App() {
   };
 
   const handleSignIn = async (email: string, password: string) => {
+    if (isSupabaseConfigured) {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        throw new Error(
+          'Internet connection is required for sign-in. Offline mode only works for an already signed-in store.'
+        );
+      }
+      try {
+        const res = await startLoginWith2Fa(email, password);
+        if (res.requires2fa && res.challenge) {
+          throw new (await import('./lib/securityClient')).TwoFactorRequiredError(
+            res.challenge
+          );
+        }
+        if (res.user && res.session) {
+          await applyVerifiedSupabaseSession(res.session);
+          await saveOfflineAuthContext(res.user, res.session);
+          setUser(res.user);
+          setActiveTab('pos');
+          return;
+        }
+      } catch (err) {
+        if (!(err instanceof ApiUnavailableFallbackError)) {
+          throw err;
+        }
+      }
+    }
+
     const signedIn = await signInShopkeeper(email, password);
     setUser(signedIn);
     setActiveTab('pos');
+  };
+
+  const handleVerify2FaOtp = async (challengeId: string, code: string) => {
+    const res = await verifyLogin2FaOtp(challengeId, code);
+    await applyVerifiedSupabaseSession(res.session);
+    await saveOfflineAuthContext(res.user, res.session);
+    setUser(res.user);
+    setActiveTab('pos');
+  };
+
+  const handleResend2FaOtp = async (challengeId: string) => {
+    return resendLogin2FaOtp(challengeId);
   };
 
   const handleSignUp = async (
@@ -944,6 +1081,7 @@ export default function App() {
     await signOutShopkeeper();
     if (prevUserId) {
       saveStoredStaffSession(prevUserId, null);
+      clearAppPinUnlockedForSession(prevUserId);
     }
     setUser(null);
     setWorkspaceLoadedUserId(null);
@@ -953,6 +1091,12 @@ export default function App() {
     setPendingSwitchEmployeeId(null);
     setIsScreenLocked(false);
     setShowStaffModal(false);
+    setAppPinState({
+      checkedUserId: null,
+      enabled: false,
+      version: 1,
+      unlocked: true,
+    });
     setMobileMenuOpen(false);
     setCart([]);
     setActiveReceiptOrder(null);
@@ -3917,6 +4061,8 @@ export default function App() {
           lang={lang}
           onToggleLanguage={handleToggleLanguage}
           onSignIn={handleSignIn}
+          onVerify2FaOtp={handleVerify2FaOtp}
+          onResend2FaOtp={handleResend2FaOtp}
           onSignUp={handleSignUp}
           t={t}
         />
@@ -4089,6 +4235,7 @@ export default function App() {
                   Boolean(activeReceiptOrder) ||
                   showStaffModal ||
                   isScreenLocked ||
+                  isAppPinLocked ||
                   isSubscriptionLocked ||
                   showCustomerDisplayPreview
                 }
@@ -4364,8 +4511,30 @@ export default function App() {
 
             {activeTab === 'settings' && activeRole === 'admin' && (
               <StoreSettingsView
+                userId={user.id}
+                userEmail={user.email}
+                isOffline={!isEffectiveOnline}
                 settings={storeSettings}
                 onSaveSettings={handleSaveStoreSettings}
+                onSecurityUpdated={(sec: AccountSecuritySettingsSummary) => {
+                  const enabled = Boolean(sec.appPinEnabled);
+                  const ver = Number(sec.appPinVersion) || 1;
+                  setAppPinState({
+                    checkedUserId: user.id,
+                    enabled,
+                    version: ver,
+                    unlocked: !enabled || isAppPinUnlockedForSession(user.id, ver),
+                  });
+                }}
+                onLockAppNow={() => {
+                  clearAppPinUnlockedForSession(user.id);
+                  setAppPinState((prev) => ({
+                    ...prev,
+                    checkedUserId: user.id,
+                    enabled: true,
+                    unlocked: false,
+                  }));
+                }}
                 t={t}
               />
             )}
@@ -4433,7 +4602,38 @@ export default function App() {
         </div>
       )}
 
-      {!isSubscriptionLocked && isWorkspaceBootstrapReady && (
+      {!isSubscriptionLocked && isAppPinLocked && user && (
+        <AppPinLockModal
+          isOpen={true}
+          userId={user.id}
+          userEmail={user.email}
+          shopName={activeStoreName}
+          isOffline={!isEffectiveOnline}
+          lang={lang}
+          onUnlocked={(ver) => {
+            markAppPinUnlockedForSession(user.id, ver);
+            setAppPinState({
+              checkedUserId: user.id,
+              enabled: true,
+              version: ver,
+              unlocked: true,
+            });
+          }}
+          onRecoveryCompleted={(ver) => {
+            markAppPinUnlockedForSession(user.id, ver);
+            setAppPinState({
+              checkedUserId: user.id,
+              enabled: true,
+              version: ver,
+              unlocked: true,
+            });
+          }}
+          onLogout={() => void handleLogout()}
+          t={t}
+        />
+      )}
+
+      {!isSubscriptionLocked && !isAppPinLocked && isWorkspaceBootstrapReady && (
         <StaffPinModal
           isOpen={showStaffModal}
           isLocked={isScreenLocked}

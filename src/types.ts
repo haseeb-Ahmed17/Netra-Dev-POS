@@ -856,5 +856,43 @@ export interface PublicStorefrontData {
   products: PublicStorefrontProduct[];
 }
 
+// Account Security: Email 2FA, Optional App PIN & Forgot PIN Email Recovery
 
+export type EmailOtpPurpose =
+  | 'login_2fa'
+  | 'enable_2fa'
+  | 'disable_2fa'
+  | 'pin_recovery';
 
+export interface AccountSecuritySettingsSummary {
+  email2faEnabled: boolean;
+  email2faEnabledAt?: string | null;
+  appPinEnabled: boolean;
+  appPinVersion: number;
+  appPinUpdatedAt?: string | null;
+  failedPinAttempts: number;
+  pinLockedUntil?: string | null;
+  lastSecurityVerifiedAt?: string | null;
+  emailProviderConfigured?: boolean;
+}
+
+export interface PendingEmail2FaChallenge {
+  challengeId: string;
+  email: string;
+  maskedEmail: string;
+  purpose: EmailOtpPurpose;
+  expiresAt: string;
+  resendAvailableAt: string;
+  attemptsRemaining: number;
+}
+
+export interface AppPinLocalState {
+  userId: string;
+  appPinEnabled: boolean;
+  appPinVersion: number;
+  localVerifierHash?: string;
+  failedAttempts: number;
+  lockedUntilMs: number | null;
+  lastSecurityVerifiedAt?: string | null;
+  updatedAt: string;
+}

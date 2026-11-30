@@ -193,3 +193,60 @@ export function hasConfiguredAdmin(
   });
 }
 
+// ---------- Personal App Lock PIN (4-6 numeric digits) ----------
+
+export function isValidAppPinFormat(pin: string): boolean {
+  return /^\d{4,6}$/.test(pin.trim());
+}
+
+export async function hashAppPinAsync(
+  pin: string,
+  saltHexOverride?: string
+): Promise<string> {
+  const normalized = pin.trim();
+  if (!isValidAppPinFormat(normalized)) {
+    throw new Error('App PIN must be 4 to 6 numeric digits.');
+  }
+  let saltBytes: Uint8Array<ArrayBuffer>;
+  if (saltHexOverride) {
+    const parsed = hexToBytes(saltHexOverride);
+    if (!parsed) throw new Error('Invalid App PIN salt.');
+    saltBytes = new Uint8Array(new ArrayBuffer(parsed.length));
+    saltBytes.set(parsed);
+  } else {
+    saltBytes = new Uint8Array(new ArrayBuffer(16));
+    globalThis.crypto.getRandomValues(saltBytes);
+  }
+  const saltHex = bytesToHex(saltBytes);
+  const hashHex = await derivePbkdf2Sha256Hex(normalized, saltBytes, PBKDF2_ITERATIONS);
+  return `${PBKDF2_PREFIX}$${PBKDF2_ITERATIONS}$${saltHex}$${hashHex}`;
+}
+
+export async function verifyAppPinHashAsync(
+  candidatePin: string,
+  storedHash?: string | null
+): Promise<boolean> {
+  const normalized = candidatePin.trim();
+  if (!isValidAppPinFormat(normalized) || !storedHash) {
+    return false;
+  }
+  const parts = storedHash.split('$');
+  if (parts.length !== 4 || parts[0] !== PBKDF2_PREFIX) {
+    return false;
+  }
+  const iterations = Number(parts[1]);
+  const saltBytes = hexToBytes(parts[2]);
+  const expectedHex = parts[3];
+  if (!Number.isInteger(iterations) || iterations < 10000 || !saltBytes || !expectedHex) {
+    return false;
+  }
+  const derivedHex = await derivePbkdf2Sha256Hex(normalized, saltBytes, iterations);
+  if (derivedHex.length !== expectedHex.length) {
+    return false;
+  }
+  let diff = 0;
+  for (let i = 0; i < derivedHex.length; i++) {
+    diff |= derivedHex.charCodeAt(i) ^ expectedHex.charCodeAt(i);
+  }
+  return diff === 0;
+}

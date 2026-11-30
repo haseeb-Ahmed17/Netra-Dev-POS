@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react';
 import { CheckCircle2, Save, Smartphone, Store } from 'lucide-react';
 import type { TranslationStrings } from '../i18n';
-import type { PaymentMethod, StoreSettings } from '../types';
+import type { AccountSecuritySettingsSummary, PaymentMethod, StoreSettings } from '../types';
+import { AccountSecuritySettingsSection } from './AccountSecuritySettingsSection';
 import { ExternalIntegrationsPanel } from './ExternalIntegrationsPanel';
 
 const CONFIGURABLE_PAYMENT_METHODS: PaymentMethod[] = [
@@ -14,14 +15,24 @@ const CONFIGURABLE_PAYMENT_METHODS: PaymentMethod[] = [
 ];
 
 interface StoreSettingsViewProps {
+  userId?: string;
+  userEmail?: string;
+  isOffline?: boolean;
   settings: StoreSettings;
   onSaveSettings: (settings: StoreSettings) => void;
+  onSecurityUpdated?: (summary: AccountSecuritySettingsSummary) => void;
+  onLockAppNow?: () => void;
   t: TranslationStrings;
 }
 
 export function StoreSettingsView({
+  userId = '',
+  userEmail = '',
+  isOffline = false,
   settings,
   onSaveSettings,
+  onSecurityUpdated,
+  onLockAppNow,
   t,
 }: StoreSettingsViewProps) {
   const [form, setForm] = useState<StoreSettings>(settings);
@@ -549,6 +560,17 @@ export function StoreSettingsView({
           </div>
         </section>
       </div>
+
+      {userId && (
+        <AccountSecuritySettingsSection
+          userId={userId}
+          userEmail={userEmail}
+          isOffline={isOffline}
+          onSecurityUpdated={onSecurityUpdated}
+          onLockAppNow={onLockAppNow}
+          t={t}
+        />
+      )}
 
       <ExternalIntegrationsPanel />
     </div>
