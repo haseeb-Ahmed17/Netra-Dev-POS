@@ -76,7 +76,12 @@ import {
   setStaffSessionHeaderToken,
   supabase,
 } from './supabaseClient';
-import { isValidSellingType, normalizeSellingUnit, roundQuantity } from './unitUtils';
+import {
+  isValidSellingType,
+  normalizeSellingUnit,
+  roundCurrency,
+  roundQuantity,
+} from './unitUtils';
 
 async function getSupabaseAccessToken(forceRefresh = false): Promise<string | null> {
   if (!isSupabaseConfigured || !supabase) return null;
@@ -1932,47 +1937,239 @@ function mapOrderFromRow(row: Record<string, unknown>): OrderRecord {
   };
 }
 
-function mapOrderToRow(order: OrderRecord, userId: string, includeExtended = true) {
+export const ALLOWED_ORDER_PAYMENT_METHODS = [
+  'cash',
+  'card',
+  'mobile',
+  'jazzcash',
+  'easypaisa',
+  'bank_transfer',
+  'udhaar',
+] as const;
+
+const ALLOWED_ORDER_PAYMENT_METHOD_SET = new Set<string>(
+  ALLOWED_ORDER_PAYMENT_METHODS
+);
+
+const ALLOWED_ORDER_RETURN_STATUSES = new Set<string>([
+  'completed',
+  'partially_refunded',
+  'refunded',
+  'exchanged',
+  'cancelled',
+]);
+
+function hasFiniteOrderNumber(value: unknown): boolean {
+  if (typeof value === 'number') {
+    return Number.isFinite(value);
+  }
+  if (typeof value === 'string' && value.trim() !== '') {
+    return Number.isFinite(Number(value));
+  }
+  return false;
+}
+
+function toFiniteOrderNumber(value: unknown, fallback = 0): number {
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? value : fallback;
+  }
+  if (typeof value === 'string' && value.trim() !== '') {
+    const parsed = Number(value);
+    return Number.isFinite(parsed) ? parsed : fallback;
+  }
+  return fallback;
+}
+
+function toNonNullOrderText(value: unknown, fallback = ''): string {
+  return typeof value === 'string' ? value : fallback;
+}
+
+function toNullableOrderText(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+export function resolveOrderPaymentAmounts(order: Partial<OrderRecord>): {
+  paidAmount: number;
+  balanceDue: number;
+} {
+  const positiveTotal = Math.max(
+    0,
+    roundCurrency(toFiniteOrderNumber(order.total, 0))
+  );
+  const hasPaid = hasFiniteOrderNumber(order.paidAmount);
+  const hasBalance = hasFiniteOrderNumber(order.balanceDue);
+
+  if (hasPaid && hasBalance) {
+    return {
+      paidAmount: Math.max(
+        0,
+        roundCurrency(toFiniteOrderNumber(order.paidAmount, 0))
+      ),
+      balanceDue: Math.max(
+        0,
+        roundCurrency(toFiniteOrderNumber(order.balanceDue, 0))
+      ),
+    };
+  }
+
+  if (hasPaid) {
+    const paidAmount = Math.max(
+      0,
+      roundCurrency(toFiniteOrderNumber(order.paidAmount, 0))
+    );
+    return {
+      paidAmount,
+      balanceDue: Math.max(0, roundCurrency(positiveTotal - paidAmount)),
+    };
+  }
+
+  if (hasBalance) {
+    const balanceDue = Math.max(
+      0,
+      roundCurrency(toFiniteOrderNumber(order.balanceDue, 0))
+    );
+    return {
+      paidAmount: Math.max(0, roundCurrency(positiveTotal - balanceDue)),
+      balanceDue,
+    };
+  }
+
+  if (Array.isArray(order.paymentSplits) && order.paymentSplits.length > 0) {
+    const nonUdhaarSplitPaid = roundCurrency(
+      order.paymentSplits
+        .filter((sp) => sp && sp.method !== 'udhaar')
+        .reduce(
+          (sum, sp) => sum + Math.max(0, toFiniteOrderNumber(sp.amount, 0)),
+          0
+        )
+    );
+    const paidAmount = Math.min(positiveTotal, Math.max(0, nonUdhaarSplitPaid));
+    return {
+      paidAmount,
+      balanceDue: Math.max(0, roundCurrency(positiveTotal - paidAmount)),
+    };
+  }
+
+  const method =
+    typeof order.paymentMethod === 'string' ? order.paymentMethod.trim() : '';
+  const hasTendered = hasFiniteOrderNumber(order.amountTendered);
+  const tendered = hasTendered
+    ? Math.max(0, roundCurrency(toFiniteOrderNumber(order.amountTendered, 0)))
+    : 0;
+
+  if (method === 'udhaar') {
+    const paidAmount = Math.min(positiveTotal, tendered);
+    return {
+      paidAmount,
+      balanceDue: Math.max(0, roundCurrency(positiveTotal - paidAmount)),
+    };
+  }
+
+  if (hasTendered && tendered > 0 && tendered < positiveTotal) {
+    return {
+      paidAmount: tendered,
+      balanceDue: Math.max(0, roundCurrency(positiveTotal - tendered)),
+    };
+  }
+
+  return {
+    paidAmount: positiveTotal,
+    balanceDue: 0,
+  };
+}
+
+export function validateOrderInsertFields(
+  order: Partial<OrderRecord> | null | undefined,
+  userId: string | null | undefined
+): string | null {
+  if (!order || typeof order !== 'object') {
+    return 'Order record is required before synchronization.';
+  }
+  if (typeof order.id !== 'string' || order.id.trim().length === 0) {
+    return 'Order id is required before Supabase synchronization.';
+  }
+  if (typeof userId !== 'string' || userId.trim().length === 0) {
+    return 'Authenticated tenant user_id is required before Supabase synchronization.';
+  }
+  if (
+    typeof order.receiptNumber !== 'string' ||
+    order.receiptNumber.trim().length === 0
+  ) {
+    return 'Order receipt_number is required before Supabase synchronization.';
+  }
+  const method =
+    typeof order.paymentMethod === 'string' ? order.paymentMethod.trim() : '';
+  if (!method || !ALLOWED_ORDER_PAYMENT_METHOD_SET.has(method)) {
+    return `Invalid or missing order payment_method "${String(
+      order.paymentMethod ?? ''
+    )}". Allowed values: ${ALLOWED_ORDER_PAYMENT_METHODS.join(', ')}.`;
+  }
+  return null;
+}
+
+export function mapOrderToRow(
+  order: OrderRecord,
+  userId: string,
+  includeExtended = true
+) {
+  const validationError = validateOrderInsertFields(order, userId);
+  if (validationError) {
+    throw new Error(validationError);
+  }
+
+  const normalizedCreatedAt =
+    typeof order.createdAt === 'string' && order.createdAt.trim().length > 0
+      ? order.createdAt.trim()
+      : new Date().toISOString();
+  const normalizedReturnStatus =
+    typeof order.returnStatus === 'string' &&
+    ALLOWED_ORDER_RETURN_STATUSES.has(order.returnStatus)
+      ? order.returnStatus
+      : 'completed';
+  const { paidAmount, balanceDue } = resolveOrderPaymentAmounts(order);
+
   const base = {
-    id: order.id,
-    user_id: userId,
-    receipt_number: order.receiptNumber,
-    created_at: order.createdAt,
-    customer_id: order.customerId ?? null,
-    customer_name: order.customerName,
-    udhaar_customer_id: order.udhaarCustomerId ?? null,
-    payment_method: order.paymentMethod,
-    items: order.items,
-    subtotal: order.subtotal,
-    discount_percent: order.discountPercent,
-    discount_amount: order.discountAmount,
-    tax_rate: order.taxRate,
-    tax_amount: order.taxAmount,
-    total: order.total,
-    amount_tendered: order.amountTendered,
-    change_due: order.changeDue,
-    transaction_id: order.transactionId ?? '',
-    return_status: order.returnStatus ?? 'completed',
-    refunded_amount: order.refundedAmount ?? 0,
-    returned_at: order.returnedAt ?? null,
-    return_note: order.returnNote ?? '',
+    id: order.id.trim(),
+    user_id: userId.trim(),
+    receipt_number: order.receiptNumber.trim(),
+    created_at: normalizedCreatedAt,
+    customer_id: toNullableOrderText(order.customerId),
+    customer_name: toNonNullOrderText(order.customerName, ''),
+    udhaar_customer_id: toNullableOrderText(order.udhaarCustomerId),
+    payment_method: order.paymentMethod.trim() as OrderRecord['paymentMethod'],
+    items: Array.isArray(order.items) ? order.items : [],
+    subtotal: toFiniteOrderNumber(order.subtotal, 0),
+    discount_percent: toFiniteOrderNumber(order.discountPercent, 0),
+    discount_amount: toFiniteOrderNumber(order.discountAmount, 0),
+    tax_rate: toFiniteOrderNumber(order.taxRate, 0),
+    tax_amount: toFiniteOrderNumber(order.taxAmount, 0),
+    total: toFiniteOrderNumber(order.total, 0),
+    amount_tendered: toFiniteOrderNumber(order.amountTendered, 0),
+    change_due: toFiniteOrderNumber(order.changeDue, 0),
+    transaction_id: toNonNullOrderText(order.transactionId, ''),
+    return_status: normalizedReturnStatus,
+    refunded_amount: toFiniteOrderNumber(order.refundedAmount, 0),
+    returned_at: toNullableOrderText(order.returnedAt),
+    return_note: toNonNullOrderText(order.returnNote, ''),
   };
   if (!includeExtended) return base;
   return {
     ...base,
-    branch_id: order.branchId ?? null,
-    branch_name: order.branchName ?? null,
-    cashier_id: order.cashierId ?? null,
-    cashier_name: order.cashierName ?? null,
-    shift_id: order.shiftId ?? null,
-    payment_splits: order.paymentSplits ?? null,
-    discount_mode: order.discountMode ?? 'percent',
-    paid_amount: order.paidAmount ?? null,
-    balance_due: order.balanceDue ?? null,
-    client_tx_ref: order.clientTxRef ?? null,
-    cancellation_reason: order.cancellationReason ?? null,
-    cancelled_by: order.cancelledBy ?? null,
-    cancelled_at: order.cancelledAt ?? null,
+    branch_id: toNullableOrderText(order.branchId),
+    branch_name: toNonNullOrderText(order.branchName, ''),
+    cashier_id: toNullableOrderText(order.cashierId),
+    cashier_name: toNonNullOrderText(order.cashierName, ''),
+    shift_id: toNullableOrderText(order.shiftId),
+    payment_splits: Array.isArray(order.paymentSplits) ? order.paymentSplits : [],
+    discount_mode: order.discountMode === 'fixed' ? 'fixed' : 'percent',
+    paid_amount: paidAmount,
+    balance_due: balanceDue,
+    client_tx_ref: toNullableOrderText(order.clientTxRef),
+    cancellation_reason: toNonNullOrderText(order.cancellationReason, ''),
+    cancelled_by: toNonNullOrderText(order.cancelledBy, ''),
+    cancelled_at: toNullableOrderText(order.cancelledAt),
   };
 }
 
@@ -3064,52 +3261,74 @@ export async function deleteProductRecord(
   return null;
 }
 
-async function pushOrderBundleToSupabase(
+export interface SupabaseOrdersClientLike {
+  from: (table: string) => {
+    upsert: (
+      values: Record<string, unknown> | Record<string, unknown>[],
+      options?: { onConflict?: string }
+    ) => Promise<{ error: { message: string } | null }>;
+  };
+  rpc: (
+    fn: string,
+    args: Record<string, unknown>
+  ) => Promise<{ error: { message: string } | null }>;
+}
+
+export async function pushOrderBundleToSupabase(
   userId: string,
   order: OrderRecord,
   updatedProducts: Product[],
   newUdhaarEntry?: UdhaarEntry,
   updatedCustomer?: Customer,
-  newUdhaarCustomer?: UdhaarCustomer
+  newUdhaarCustomer?: UdhaarCustomer,
+  clientOverride?: SupabaseOrdersClientLike
 ): Promise<{ error: string | null; networkFailure: boolean }> {
-  if (!isSupabaseConfigured || !supabase) {
+  const validationError = validateOrderInsertFields(order, userId);
+  if (validationError) {
+    return { error: validationError, networkFailure: false };
+  }
+
+  const client = clientOverride ?? supabase;
+  if ((!isSupabaseConfigured && !clientOverride) || !client) {
     return { error: null, networkFailure: false };
   }
 
   try {
-    const { error: ordErr } = await supabase
+    const extendedRow = mapOrderToRow(order, userId, true);
+    const { error: ordErr } = await client
       .from('orders')
-      .upsert(mapOrderToRow(order, userId, true), { onConflict: 'id' });
+      .upsert(extendedRow, { onConflict: 'id' });
     if (ordErr) {
       if (isMissingColumnError(ordErr.message)) {
-        const { error: legacyOrdErr } = await supabase
+        const legacyRow = mapOrderToRow(order, userId, false);
+        const { error: legacyOrdErr } = await client
           .from('orders')
-          .upsert(mapOrderToRow(order, userId, false), { onConflict: 'id' });
+          .upsert(legacyRow, { onConflict: 'id' });
         if (legacyOrdErr) {
           if (
             /transaction_id|return_status|refunded_amount|returned_at|return_note/i.test(
               legacyOrdErr.message
             )
           ) {
-            const { error: coreOrdErr } = await supabase.from('orders').upsert(
+            const { error: coreOrdErr } = await client.from('orders').upsert(
               {
-                id: order.id,
-                user_id: userId,
-                receipt_number: order.receiptNumber,
-                created_at: order.createdAt,
-                customer_id: order.customerId ?? null,
-                customer_name: order.customerName,
-                udhaar_customer_id: order.udhaarCustomerId ?? null,
-                payment_method: order.paymentMethod,
-                items: order.items,
-                subtotal: order.subtotal,
-                discount_percent: order.discountPercent,
-                discount_amount: order.discountAmount,
-                tax_rate: order.taxRate,
-                tax_amount: order.taxAmount,
-                total: order.total,
-                amount_tendered: order.amountTendered,
-                change_due: order.changeDue,
+                id: legacyRow.id,
+                user_id: legacyRow.user_id,
+                receipt_number: legacyRow.receipt_number,
+                created_at: legacyRow.created_at,
+                customer_id: legacyRow.customer_id,
+                customer_name: legacyRow.customer_name,
+                udhaar_customer_id: legacyRow.udhaar_customer_id,
+                payment_method: legacyRow.payment_method,
+                items: legacyRow.items,
+                subtotal: legacyRow.subtotal,
+                discount_percent: legacyRow.discount_percent,
+                discount_amount: legacyRow.discount_amount,
+                tax_rate: legacyRow.tax_rate,
+                tax_amount: legacyRow.tax_amount,
+                total: legacyRow.total,
+                amount_tendered: legacyRow.amount_tendered,
+                change_due: legacyRow.change_due,
               },
               { onConflict: 'id' }
             );
@@ -3143,14 +3362,14 @@ async function pushOrderBundleToSupabase(
     ).map(([product_id, delta]) => ({ product_id, delta }));
 
     if (stockDeltas.length > 0) {
-      const { error: deltaErr } = await supabase.rpc('apply_order_stock_delta', {
+      const { error: deltaErr } = await client.rpc('apply_order_stock_delta', {
         p_deltas: stockDeltas,
       });
       if (deltaErr) {
         if (/PGRST202|Could not find the function/i.test(deltaErr.message)) {
           const soldIds = new Set(order.items.map((i) => i.productId));
           const productsToUpdate = updatedProducts.filter((p) => soldIds.has(p.id));
-          if (productsToUpdate.length > 0) {
+          if (productsToUpdate.length > 0 && !clientOverride) {
             const stockRes = await upsertProductsCompat(userId, productsToUpdate);
             if (stockRes.error) {
               return {
@@ -3169,7 +3388,7 @@ async function pushOrderBundleToSupabase(
     }
 
     if (newUdhaarCustomer) {
-      const { error: khataCustErr } = await supabase
+      const { error: khataCustErr } = await client
         .from('udhaar_customers')
         .upsert(mapUdhaarCustomerToRow(newUdhaarCustomer, userId), {
           onConflict: 'id',
@@ -3183,7 +3402,7 @@ async function pushOrderBundleToSupabase(
     }
 
     if (newUdhaarEntry) {
-      const { error: ueErr } = await supabase.from('udhaar_entries').upsert(
+      const { error: ueErr } = await client.from('udhaar_entries').upsert(
         {
           id: newUdhaarEntry.id,
           user_id: userId,
@@ -3205,7 +3424,7 @@ async function pushOrderBundleToSupabase(
     }
 
     if (updatedCustomer) {
-      const { error: custErr } = await supabase
+      const { error: custErr } = await client
         .from('customers')
         .upsert(mapCustomerToRow(updatedCustomer, userId));
       if (custErr) {
@@ -3245,6 +3464,16 @@ export async function insertOrderRecordWithRuntime(
   newUdhaarCustomer?: UdhaarCustomer,
   overrides?: OrderInsertRuntimeOverrides
 ): Promise<OrderInsertResult> {
+  const validationError = validateOrderInsertFields(order, userId);
+  if (validationError) {
+    return {
+      syncError: validationError,
+      queuedOffline: false,
+      persistedLocally: false,
+      persistenceError: validationError,
+    };
+  }
+
   const ws = await loadLocalWorkspaceAsync(userId);
   const alreadyStored = ws.orders.some(
     (o) =>
@@ -3375,12 +3604,29 @@ export async function insertOrderRecord(
   );
 }
 
-export async function updateOrderReturnRecord(
+export interface OrderReturnRuntimeOverrides {
+  isSupabaseConfigured?: boolean;
+  upsertOrderRow?: (
+    row: Record<string, unknown>
+  ) => Promise<{ error: { message: string } | null }>;
+  applyStockDeltas?: (
+    deltas: { product_id: string; delta: number }[],
+    restockedProducts: Product[]
+  ) => Promise<string | null>;
+}
+
+export async function updateOrderReturnRecordWithRuntime(
   userId: string,
   updatedOrder: OrderRecord,
   restockedProducts: Product[],
-  restockDeltas?: { productId: string; delta: number }[]
+  restockDeltas?: { productId: string; delta: number }[],
+  overrides?: OrderReturnRuntimeOverrides
 ): Promise<string | null> {
+  const validationError = validateOrderInsertFields(updatedOrder, userId);
+  if (validationError) {
+    return validationError;
+  }
+
   const ws = loadLocalWorkspace(userId);
   ws.orders = ws.orders.map((o) =>
     o.id === updatedOrder.id ? updatedOrder : o
@@ -3391,52 +3637,73 @@ export async function updateOrderReturnRecord(
   }
   saveLocalWorkspace(userId, ws);
 
-  if (isSupabaseConfigured && supabase) {
+  const useSupabase =
+    overrides?.isSupabaseConfigured !== undefined
+      ? overrides.isSupabaseConfigured
+      : isSupabaseConfigured;
+
+  if (useSupabase && (overrides?.upsertOrderRow || supabase)) {
     const deltasPayload = (restockDeltas ?? [])
       .filter((d) => d.delta !== 0)
       .map((d) => ({ product_id: d.productId, delta: roundQuantity(d.delta) }));
 
-    if (deltasPayload.length > 0) {
-      const { error: deltaErr } = await supabase.rpc('apply_order_stock_delta', {
-        p_deltas: deltasPayload,
-      });
-      if (deltaErr) {
-        if (/PGRST202|Could not find the function/i.test(deltaErr.message)) {
-          if (restockedProducts.length > 0) {
-            const prodRes = await upsertProductsCompat(userId, restockedProducts);
-            if (prodRes.error) return prodRes.error.message;
+    if (overrides?.applyStockDeltas) {
+      const stockErr = await overrides.applyStockDeltas(
+        deltasPayload,
+        restockedProducts
+      );
+      if (stockErr) return stockErr;
+    } else if (supabase) {
+      if (deltasPayload.length > 0) {
+        const { error: deltaErr } = await supabase.rpc('apply_order_stock_delta', {
+          p_deltas: deltasPayload,
+        });
+        if (deltaErr) {
+          if (/PGRST202|Could not find the function/i.test(deltaErr.message)) {
+            if (restockedProducts.length > 0) {
+              const prodRes = await upsertProductsCompat(userId, restockedProducts);
+              if (prodRes.error) return prodRes.error.message;
+            }
+          } else {
+            return deltaErr.message;
           }
-        } else {
-          return deltaErr.message;
         }
+      } else if (restockedProducts.length > 0) {
+        const prodRes = await upsertProductsCompat(userId, restockedProducts);
+        if (prodRes.error) return prodRes.error.message;
       }
-    } else if (restockedProducts.length > 0) {
-      const prodRes = await upsertProductsCompat(userId, restockedProducts);
-      if (prodRes.error) return prodRes.error.message;
     }
 
-    const { error: ordErr } = await supabase
-      .from('orders')
-      .upsert(mapOrderToRow(updatedOrder, userId, true), { onConflict: 'id' });
+    const upsertRow =
+      overrides?.upsertOrderRow ??
+      (async (row: Record<string, unknown>) =>
+        supabase!.from('orders').upsert(row, { onConflict: 'id' }));
+
+    const extendedRow = mapOrderToRow(updatedOrder, userId, true);
+    const { error: ordErr } = await upsertRow(extendedRow);
 
     if (ordErr) {
       if (isMissingColumnError(ordErr.message)) {
-        const { error: legacyErr } = await supabase
-          .from('orders')
-          .upsert(mapOrderToRow(updatedOrder, userId, false), { onConflict: 'id' });
+        const legacyRow = mapOrderToRow(updatedOrder, userId, false);
+        const { error: legacyErr } = await upsertRow(legacyRow);
         if (!legacyErr) return null;
-        if (/return_status|refunded_amount|returned_at|return_note/i.test(legacyErr.message)) {
+        if (
+          /return_status|refunded_amount|returned_at|return_note/i.test(
+            legacyErr.message
+          ) &&
+          supabase
+        ) {
           const { error: fallbackErr } = await supabase
             .from('orders')
             .update({
-              items: updatedOrder.items,
-              subtotal: updatedOrder.subtotal,
-              discount_amount: updatedOrder.discountAmount,
-              tax_amount: updatedOrder.taxAmount,
-              total: updatedOrder.total,
+              items: legacyRow.items,
+              subtotal: legacyRow.subtotal,
+              discount_amount: legacyRow.discount_amount,
+              tax_amount: legacyRow.tax_amount,
+              total: legacyRow.total,
             })
-            .eq('id', updatedOrder.id)
-            .eq('user_id', userId);
+            .eq('id', legacyRow.id)
+            .eq('user_id', legacyRow.user_id);
           if (fallbackErr) return fallbackErr.message;
           return legacyErr.message;
         }
@@ -3447,6 +3714,20 @@ export async function updateOrderReturnRecord(
   }
 
   return null;
+}
+
+export async function updateOrderReturnRecord(
+  userId: string,
+  updatedOrder: OrderRecord,
+  restockedProducts: Product[],
+  restockDeltas?: { productId: string; delta: number }[]
+): Promise<string | null> {
+  return updateOrderReturnRecordWithRuntime(
+    userId,
+    updatedOrder,
+    restockedProducts,
+    restockDeltas
+  );
 }
 
 export interface SyncOfflineQueueResult {
@@ -3614,6 +3895,20 @@ export async function syncOfflineQueueWithRuntime(
     let offlineStill = false;
 
     for (const item of userQueue) {
+      const validationError = validateOrderInsertFields(item.order, userId);
+      if (validationError) {
+        lastError = validationError;
+        events.push({
+          id: generateUuid(),
+          actionType: 'sync_error',
+          summary: `Invalid order payload for ${item.order?.receiptNumber || item.id}`,
+          status: 'failed',
+          detail: validationError,
+          createdAt: new Date().toISOString(),
+        });
+        break;
+      }
+
       // Duplicate transaction check: if order ID or clientTxRef already exists in cloud, skip stock delta to prevent double deduction
       const dupCheck = await checkCloud(userId, item.order);
 
