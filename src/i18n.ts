@@ -624,6 +624,22 @@ export interface TranslationStrings {
   sellingUnitLabel: string;
   selectUnitPlaceholder: string;
   sellingUnitRequiredError: string;
+  sellingTypeLabel: string;
+  sellingTypePieceLabel: string;
+  sellingTypeWeightLabel: string;
+  sellingTypeBothLabel: string;
+  piecePriceLabel: string;
+  weightPricePerKgLabel: string;
+  packageSizeKgLabel: string;
+  packageDescLabel: string;
+  packageDescPlaceholder: string;
+  dualUnitRequiredError: string;
+  pieceModeShort: string;
+  weightModeShort: string;
+  deductsStockHint: string;
+  insufficientStockError: string;
+  addPieceBtn: string;
+  addWeightBtn: string;
   customQtyHint: string;
   pinEncryptedBadge: string;
   pinOptionalEditHint: string;
@@ -1408,6 +1424,22 @@ export const TRANSLATIONS: Record<Language, TranslationStrings> = {
     sellingUnitLabel: 'Selling Unit',
     selectUnitPlaceholder: 'Select unit (kg, litre, piece...)',
     sellingUnitRequiredError: 'Please select a selling unit for this product.',
+    sellingTypeLabel: 'Selling Type',
+    sellingTypePieceLabel: 'Per Piece',
+    sellingTypeWeightLabel: 'Per Weight',
+    sellingTypeBothLabel: 'Both',
+    piecePriceLabel: 'Price per Piece (Rs.)',
+    weightPricePerKgLabel: 'Price per kg (Rs.)',
+    packageSizeKgLabel: 'Package Size (kg per piece)',
+    packageDescLabel: 'Package Description (Optional)',
+    packageDescPlaceholder: 'e.g., 1kg bag, 5kg bag, 10kg bag, 50kg bag',
+    dualUnitRequiredError: 'Please enter valid piece price, price per kg, and package size (kg).',
+    pieceModeShort: 'Piece',
+    weightModeShort: 'Weight',
+    deductsStockHint: 'Deducts',
+    insufficientStockError: 'Requested quantity exceeds available stock.',
+    addPieceBtn: '+ Piece',
+    addWeightBtn: '+ Weight',
     customQtyHint: 'Enter any exact or decimal quantity (e.g. 0.25, 1.5, 3.75)',
     pinEncryptedBadge: 'PIN Encrypted (PBKDF2/Bcrypt)',
     pinOptionalEditHint: 'Leave blank to keep existing PIN',
@@ -2181,6 +2213,22 @@ export const TRANSLATIONS: Record<Language, TranslationStrings> = {
     sellingUnitLabel: 'فروخت کی اکائی (یونٹ)',
     selectUnitPlaceholder: 'اکائی منتخب کریں (کلو، لیٹر، پیس...)',
     sellingUnitRequiredError: 'براہ کرم اس پروڈکٹ کی فروخت کی اکائی منتخب کریں۔',
+    sellingTypeLabel: 'فروخت کا طریقہ',
+    sellingTypePieceLabel: 'فی پیس',
+    sellingTypeWeightLabel: 'وزن کے حساب سے',
+    sellingTypeBothLabel: 'دونوں (پیس اور وزن)',
+    piecePriceLabel: 'فی پیس قیمت (روپے)',
+    weightPricePerKgLabel: 'فی کلو قیمت (روپے)',
+    packageSizeKgLabel: 'پیکج کا وزن (کلو فی پیس)',
+    packageDescLabel: 'پیکج کی تفصیل (اختیاری)',
+    packageDescPlaceholder: 'مثلاً 1 کلو بیگ، 5 کلو بیگ، 10 کلو بیگ، 50 کلو بیگ',
+    dualUnitRequiredError: 'براہ کرم درست فی پیس قیمت، فی کلو قیمت اور پیکج کا وزن (کلو) درج کریں۔',
+    pieceModeShort: 'پیس',
+    weightModeShort: 'وزن',
+    deductsStockHint: 'اسٹاک کم ہوگا',
+    insufficientStockError: 'درج کردہ مقدار دستیاب اسٹاک سے زیادہ ہے۔',
+    addPieceBtn: '+ پیس',
+    addWeightBtn: '+ وزن',
     customQtyHint: 'درست یا اعشاری مقدار درج کریں (مثلاً 0.25، 1.5، 3.75)',
     pinEncryptedBadge: 'خفیہ پن محفوظ (ہیشڈ)',
     pinOptionalEditHint: 'موجودہ پن برقرار رکھنے کے لیے خالی چھوڑ دیں',

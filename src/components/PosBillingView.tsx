@@ -35,14 +35,23 @@ import {
 } from '../lib/barcodeScanner';
 import { broadcastCustomerDisplay } from '../lib/hardwareBridge';
 import { generateUuid } from '../lib/idUtils';
+import { getCartItemEnteredState } from '../lib/dualUnitCart';
 import {
   calculateUnitAwarePrice,
+  computeDualUnitLine,
+  formatLineItemDisplayQuantity,
   formatQuantity,
   formatQuantityWithUnit,
+  getCartLineKey,
   getCompatibleUnits,
   getOptionalUnitShortcuts,
+  getPackageSizeInBaseUnit,
+  getProductPiecePrice,
+  getProductWeightPricePerKg,
   getUnitLabel,
   normalizeSellingUnit,
+  resolveDefaultSellingMode,
+  resolveSellingType,
   roundCurrency,
   roundQuantity,
 } from '../lib/unitUtils';
@@ -59,6 +68,8 @@ import type {
   Product,
   ReminderSchedule,
   ScannerMode,
+  SellingMode,
+  SellingType,
   SellingUnit,
   StoreSettings,
   UdhaarCustomer,
@@ -106,21 +117,42 @@ interface PosBillingViewProps {
     crmCustomer: Customer;
     khataCustomer: UdhaarCustomer;
   };
-  onAddToCart: (productId: string) => void;
-  onUpdateQuantity: (productId: string, delta: number, isReturn?: boolean) => void;
+  onAddToCart: (productId: string, sellingMode?: SellingMode) => void;
+  onUpdateQuantity: (
+    productId: string,
+    delta: number,
+    isReturn?: boolean,
+    sellingMode?: SellingMode
+  ) => void;
   onSetQuantity: (
     productId: string,
     quantity: number,
     isReturn?: boolean,
-    enteredUnit?: SellingUnit
+    enteredUnit?: SellingUnit,
+    sellingMode?: SellingMode
   ) => void;
   onSetCartItemDiscount?: (
     productId: string,
     isReturn: boolean,
-    discountPercent: number
+    discountPercent: number,
+    sellingMode?: SellingMode
   ) => void;
-  onToggleReturn: (productId: string, currentIsReturn: boolean) => void;
-  onRemoveFromCart: (productId: string, isReturn?: boolean) => void;
+  onSwitchSellingMode?: (
+    productId: string,
+    isReturn: boolean,
+    currentMode: SellingMode,
+    nextMode: SellingMode
+  ) => void;
+  onToggleReturn: (
+    productId: string,
+    currentIsReturn: boolean,
+    sellingMode?: SellingMode
+  ) => void;
+  onRemoveFromCart: (
+    productId: string,
+    isReturn?: boolean,
+    sellingMode?: SellingMode
+  ) => void;
   onClearCart: () => void;
   onHoldCurrentBill?: (payload: {
     customerId?: string;
@@ -162,6 +194,7 @@ export function PosBillingView({
   onUpdateQuantity,
   onSetQuantity,
   onSetCartItemDiscount,
+  onSwitchSellingMode,
   onToggleReturn,
   onRemoveFromCart,
   onClearCart,
@@ -208,6 +241,7 @@ export function PosBillingView({
 
   const [showSaleBanner, setShowSaleBanner] = useState(false);
   const [qtyDrafts, setQtyDrafts] = useState<Record<string, string>>({});
+  const [stockErrors, setStockErrors] = useState<Record<string, boolean>>({});
   const [scanFeedback, setScanFeedback] = useState<{
     type: 'success' | 'error';
     message: string;
@@ -255,7 +289,10 @@ export function PosBillingView({
     const map = new Map<string, number>();
     for (const item of cart) {
       if (!item.isReturn) {
-        map.set(item.productId, (map.get(item.productId) ?? 0) + item.quantity);
+        map.set(
+          item.productId,
+          roundQuantity((map.get(item.productId) ?? 0) + item.quantity)
+        );
       }
     }
     return map;
@@ -272,15 +309,22 @@ export function PosBillingView({
       const currentCartQty = roundQuantity(cartQtyMap.get(matched.id) ?? 0);
       const remaining = roundQuantity(matched.stock - currentCartQty);
       const prodName = lang === 'ur' ? matched.nameUr : matched.nameEn;
+      const defaultMode = resolveDefaultSellingMode(matched);
+      const requiredMin =
+        defaultMode === 'piece' &&
+        (matched.sellingUnit === 'kg' || matched.sellingUnit === 'g')
+          ? getPackageSizeInBaseUnit(matched)
+          : 0;
 
-      if (remaining <= 0) {
+      if (remaining <= 0 || (requiredMin > 0 && remaining + 0.0001 < requiredMin)) {
         showScanFeedback('error', `${t.barcodeScanOutOfStock}: ${prodName}`);
         return;
       }
 
-      const increment = remaining < 1 ? remaining : 1;
+      const increment =
+        requiredMin > 0 ? requiredMin : remaining < 1 ? remaining : 1;
       const nextQty = roundQuantity(currentCartQty + increment);
-      const draftKey = `${matched.id}-sale`;
+      const draftKey = getCartLineKey(matched.id, false, defaultMode);
 
       setShowSaleBanner(false);
       setQtyDrafts((prev) => {
@@ -289,7 +333,7 @@ export function PosBillingView({
         delete next[draftKey];
         return next;
       });
-      onAddToCart(matched.id);
+      onAddToCart(matched.id, defaultMode);
       showScanFeedback(
         'success',
         `${t.barcodeScanAdded}: ${prodName} (${formatQuantityWithUnit(
@@ -461,25 +505,32 @@ export function PosBillingView({
   }, [products, searchQuery, selectedCategory]);
 
   const lineItems: (OrderLineItem & {
+    sellingType: SellingType;
+    sellingMode: SellingMode;
     sellingUnit: NonNullable<OrderLineItem['sellingUnit']>;
     enteredUnit: SellingUnit;
+    enteredQuantity: number;
+    enteredUnitPrice: number;
     itemDiscountPercent: number;
     itemDiscountAmount: number;
     isReturn: boolean;
     availableStock: number;
+    packageSizeInBase: number;
   })[] = useMemo(() => {
     return cart
       .map((item) => {
         const prod = productMap.get(item.productId);
         if (!prod) return null;
         const isRet = Boolean(item.isReturn);
-        const baseUnit = normalizeSellingUnit(prod.sellingUnit);
-        const enteredUnit = normalizeSellingUnit(item.enteredUnit || baseUnit);
-        const qtyBase = roundQuantity(item.quantity);
+        const state = getCartItemEnteredState(item, prod);
         const itemDiscPct = Math.max(0, Math.min(100, item.itemDiscountPercent || 0));
-        const grossTotal = roundCurrency(prod.price * qtyBase);
-        const itemDiscAmt = roundCurrency(grossTotal * (itemDiscPct / 100));
-        const netTotal = roundCurrency(grossTotal - itemDiscAmt);
+        const computed = computeDualUnitLine({
+          product: prod,
+          sellingMode: state.sellingMode,
+          enteredQuantity: state.enteredQuantity,
+          enteredUnit: state.enteredUnit,
+          itemDiscountPercent: itemDiscPct,
+        });
         const effectiveTaxRate =
           (prod.taxRate ?? 0) > 0 ? prod.taxRate : storeSettings.defaultTaxRate ?? 0;
 
@@ -489,31 +540,27 @@ export function PosBillingView({
           nameEn: prod.nameEn,
           nameUr: prod.nameUr,
           category: prod.category,
-          sellingUnit: baseUnit,
-          enteredUnit,
+          sellingType: resolveSellingType(prod),
+          sellingMode: computed.sellingMode,
+          sellingUnit: computed.baseUnit,
+          enteredUnit: computed.enteredUnit,
+          enteredQuantity: computed.enteredQuantity,
+          enteredUnitPrice: computed.enteredUnitPrice,
+          packageSizeKg: prod.packageSizeKg,
+          packageDescription: prod.packageDescription,
           itemDiscountPercent: itemDiscPct,
-          itemDiscountAmount: itemDiscAmt,
-          unitPrice: prod.price,
+          itemDiscountAmount: computed.itemDiscountAmount,
+          unitPrice: computed.baseUnitPrice,
           unitCost: prod.cost,
           taxRate: effectiveTaxRate,
-          quantity: qtyBase,
-          lineTotal: isRet ? -netTotal : netTotal,
+          quantity: computed.stockQuantity,
+          lineTotal: isRet ? -computed.netTotal : computed.netTotal,
           isReturn: isRet,
           availableStock: prod.stock,
+          packageSizeInBase: getPackageSizeInBaseUnit(prod),
         };
       })
-      .filter(
-        (
-          x
-        ): x is OrderLineItem & {
-          sellingUnit: NonNullable<OrderLineItem['sellingUnit']>;
-          enteredUnit: SellingUnit;
-          itemDiscountPercent: number;
-          itemDiscountAmount: number;
-          isReturn: boolean;
-          availableStock: number;
-        } => x !== null
-      );
+      .filter((x): x is NonNullable<typeof x> => x !== null);
   }, [cart, productMap, storeSettings.defaultTaxRate]);
 
   const totalUnitsInCart = useMemo(
@@ -558,7 +605,7 @@ export function PosBillingView({
       lang,
       items: lineItems.map((li) => ({
         name: lang === 'ur' ? li.nameUr : li.nameEn,
-        qtyLabel: formatQuantityWithUnit(li.quantity, li.sellingUnit, lang),
+        qtyLabel: formatLineItemDisplayQuantity(li, lang),
         lineTotal: li.lineTotal,
       })),
       subtotal,
@@ -993,6 +1040,12 @@ export function PosBillingView({
                   0,
                   roundQuantity(product.stock - inCartQty)
                 );
+                const sellingType = resolveSellingType(product);
+                const packSizeInBase = getPackageSizeInBaseUnit(product);
+                const canAddPiece =
+                  sellingType === 'both'
+                    ? remainingStock + 0.0001 >= packSizeInBase
+                    : remainingStock > 0;
                 const isOutOfStock = remainingStock <= 0;
                 const productName = lang === 'ur' ? product.nameUr : product.nameEn;
                 const unitLabel = getUnitLabel(product.sellingUnit, lang);
@@ -1039,49 +1092,111 @@ export function PosBillingView({
                         <h2 className="text-base font-semibold text-slate-900 leading-snug">
                           {productName}
                         </h2>
-                        {(product.brand || product.variant) && (
+                        {(product.brand || product.variant || product.packageDescription) && (
                           <p className="text-xs text-slate-500 mt-0.5">
-                            {[product.brand, product.variant].filter(Boolean).join(' · ')}
+                            {[product.brand, product.variant, product.packageDescription]
+                              .filter(Boolean)
+                              .join(' · ')}
                           </p>
                         )}
                       </div>
 
-                      <div className="pt-2 border-t border-slate-100 flex items-center justify-between gap-3">
-                        <span className="font-mono text-base font-bold text-slate-900 tabular-nums whitespace-nowrap">
-                          {formatCurrency(product.price, lang)}
-                          <span className="text-xs font-normal text-slate-500">
-                            {' '}
-                            / {unitLabel}
-                          </span>
-                        </span>
+                      {sellingType === 'both' ? (
+                        <div className="pt-2 border-t border-slate-100 space-y-2">
+                          <div className="flex items-center justify-between gap-2 text-xs">
+                            <span className="font-mono font-bold text-slate-900 tabular-nums">
+                              {formatCurrency(getProductPiecePrice(product), lang)}
+                              <span className="font-sans font-normal text-slate-500">
+                                {' '}
+                                / {t.pieceModeShort}
+                                {product.packageSizeKg
+                                  ? ` (${formatQuantity(product.packageSizeKg)} kg)`
+                                  : ''}
+                              </span>
+                            </span>
+                            <span className="font-mono font-semibold text-teal-800 tabular-nums">
+                              {formatCurrency(getProductWeightPricePerKg(product), lang)}
+                              <span className="font-sans font-normal text-slate-500">
+                                {' '}
+                                / {unitLabel}
+                              </span>
+                            </span>
+                          </div>
 
-                        <button
-                          type="button"
-                          disabled={isOutOfStock}
-                          onClick={() => {
-                            setShowSaleBanner(false);
-                            onAddToCart(product.id);
-                          }}
-                          className={`inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg whitespace-nowrap shrink-0 min-h-[40px] transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 ${
-                            isOutOfStock
-                              ? 'bg-slate-100 text-slate-400 cursor-not-allowed'
-                              : inCartQty > 0
-                              ? 'bg-teal-800 hover:bg-teal-900 text-white'
-                              : 'bg-teal-700 hover:bg-teal-800 text-white'
-                          }`}
-                        >
-                          <Plus className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                          <span>
-                            {inCartQty > 0
-                              ? `${t.addedMore} (${formatQuantityWithUnit(
-                                  inCartQty,
-                                  product.sellingUnit,
-                                  lang
-                                )})`
-                              : t.addToCart}
+                          <div className="grid grid-cols-2 gap-2">
+                            <button
+                              type="button"
+                              disabled={!canAddPiece}
+                              onClick={() => {
+                                setShowSaleBanner(false);
+                                onAddToCart(product.id, 'piece');
+                              }}
+                              className={`inline-flex items-center justify-center gap-1 px-2.5 py-2 text-xs font-semibold rounded-lg min-h-[38px] transition-colors cursor-pointer ${
+                                !canAddPiece
+                                  ? 'bg-slate-100 text-slate-400 cursor-not-allowed'
+                                  : 'bg-teal-700 hover:bg-teal-800 text-white'
+                              }`}
+                            >
+                              <span>{t.addPieceBtn}</span>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isOutOfStock}
+                              onClick={() => {
+                                setShowSaleBanner(false);
+                                onAddToCart(product.id, 'weight');
+                              }}
+                              className={`inline-flex items-center justify-center gap-1 px-2.5 py-2 text-xs font-semibold rounded-lg min-h-[38px] transition-colors cursor-pointer ${
+                                isOutOfStock
+                                  ? 'bg-slate-100 text-slate-400 cursor-not-allowed'
+                                  : 'bg-slate-900 hover:bg-slate-800 text-white'
+                              }`}
+                            >
+                              <span>{t.addWeightBtn}</span>
+                            </button>
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="pt-2 border-t border-slate-100 flex items-center justify-between gap-3">
+                          <span className="font-mono text-base font-bold text-slate-900 tabular-nums whitespace-nowrap">
+                            {formatCurrency(product.price, lang)}
+                            <span className="text-xs font-normal text-slate-500">
+                              {' '}
+                              / {unitLabel}
+                            </span>
                           </span>
-                        </button>
-                      </div>
+
+                          <button
+                            type="button"
+                            disabled={isOutOfStock}
+                            onClick={() => {
+                              setShowSaleBanner(false);
+                              onAddToCart(
+                                product.id,
+                                sellingType === 'weight' ? 'weight' : 'piece'
+                              );
+                            }}
+                            className={`inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg whitespace-nowrap shrink-0 min-h-[40px] transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 ${
+                              isOutOfStock
+                                ? 'bg-slate-100 text-slate-400 cursor-not-allowed'
+                                : inCartQty > 0
+                                ? 'bg-teal-800 hover:bg-teal-900 text-white'
+                                : 'bg-teal-700 hover:bg-teal-800 text-white'
+                            }`}
+                          >
+                            <Plus className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                            <span>
+                              {inCartQty > 0
+                                ? `${t.addedMore} (${formatQuantityWithUnit(
+                                    inCartQty,
+                                    product.sellingUnit,
+                                    lang
+                                  )})`
+                                : t.addToCart}
+                            </span>
+                          </button>
+                        </div>
+                      )}
                     </div>
                   </article>
                 );
@@ -1156,34 +1271,63 @@ export function PosBillingView({
           ) : (
             <div className="divide-y divide-slate-100 max-h-[360px] overflow-y-auto my-2">
               {lineItems.map((item) => {
+                const prod = productMap.get(item.productId);
                 const name = lang === 'ur' ? item.nameUr : item.nameEn;
                 const isRet = Boolean(item.isReturn);
-                const canIncrement = isRet || item.quantity < item.availableStock;
-                const unitLabel = getUnitLabel(item.sellingUnit, lang);
-                const compatibleUnits = getCompatibleUnits(item.sellingUnit);
-                const shortcuts = getOptionalUnitShortcuts(item.sellingUnit);
-                const draftKey = `${item.productId}-${isRet ? 'ret' : 'sale'}`;
+                const lineKey = getCartLineKey(item.productId, isRet, item.sellingMode);
+                const totalCartForProd = roundQuantity(
+                  cartQtyMap.get(item.productId) ?? 0
+                );
+                const otherLinesForProd = isRet
+                  ? 0
+                  : Math.max(0, roundQuantity(totalCartForProd - item.quantity));
+                const maxAllowedForThisLine = Math.max(
+                  0,
+                  roundQuantity(item.availableStock - otherLinesForProd)
+                );
+                const canIncrement =
+                  isRet ||
+                  (item.sellingMode === 'piece' &&
+                  (item.sellingUnit === 'kg' || item.sellingUnit === 'g')
+                    ? item.quantity + item.packageSizeInBase <=
+                      maxAllowedForThisLine + 0.0001
+                    : item.quantity < maxAllowedForThisLine);
 
-                const defaultEnteredDisplay =
-                  item.enteredUnit !== item.sellingUnit
-                    ? formatQuantity(
-                        calculateUnitAwarePrice(
-                          1,
-                          item.enteredUnit,
-                          item.quantity,
-                          item.sellingUnit
-                        ).baseQuantity
-                      )
-                    : formatQuantity(item.quantity);
+                const baseUnitLabel = getUnitLabel(item.sellingUnit, lang);
+                const enteredUnitLabel = getUnitLabel(item.enteredUnit, lang);
+                const rateUnitLabel =
+                  item.sellingMode === 'weight'
+                    ? getUnitLabel(item.sellingUnit === 'g' ? 'g' : 'kg', lang)
+                    : item.sellingUnit === 'kg' || item.sellingUnit === 'g'
+                    ? getUnitLabel('piece', lang)
+                    : baseUnitLabel;
+
+                const compatibleUnits =
+                  item.sellingMode === 'piece' &&
+                  (item.sellingUnit === 'kg' || item.sellingUnit === 'g')
+                    ? (['piece'] as SellingUnit[])
+                    : getCompatibleUnits(item.sellingUnit);
+
+                const shortcuts =
+                  item.sellingMode === 'weight' ||
+                  (item.sellingMode === 'piece' &&
+                    item.sellingUnit !== 'kg' &&
+                    item.sellingUnit !== 'g')
+                    ? getOptionalUnitShortcuts(item.sellingUnit)
+                    : [];
 
                 const displayQtyValue =
-                  qtyDrafts[draftKey] !== undefined
-                    ? qtyDrafts[draftKey]
-                    : defaultEnteredDisplay;
+                  qtyDrafts[lineKey] !== undefined
+                    ? qtyDrafts[lineKey]
+                    : formatQuantity(item.enteredQuantity);
+
+                const canSwitchToPiece =
+                  isRet ||
+                  maxAllowedForThisLine + 0.0001 >= item.packageSizeInBase;
 
                 return (
                   <div
-                    key={draftKey}
+                    key={lineKey}
                     className={`py-3 flex flex-col gap-2 ${
                       isRet ? 'bg-red-50/60 border-s-2 border-red-500 px-2.5 rounded-lg my-1' : ''
                     }`}
@@ -1201,31 +1345,97 @@ export function PosBillingView({
                           )}
                         </div>
                         <p className="text-xs font-mono text-slate-500 tabular-nums mt-0.5">
-                          {formatCurrency(item.unitPrice, lang)} / {unitLabel}
+                          {formatCurrency(item.enteredUnitPrice, lang)} / {rateUnitLabel}
                           {item.taxRate > 0 ? ` · +${item.taxRate}% ${t.taxCol}` : ''}
                         </p>
+                        {item.sellingMode === 'piece' &&
+                          (item.sellingUnit === 'kg' || item.sellingUnit === 'g') && (
+                            <p className="text-[11px] text-teal-800 mt-0.5 tabular-nums">
+                              {t.deductsStockHint}:{' '}
+                              {formatQuantityWithUnit(item.quantity, item.sellingUnit, lang)}
+                              {item.packageDescription
+                                ? ` · ${item.packageDescription}`
+                                : ''}
+                            </p>
+                          )}
                       </div>
 
-                      <button
-                        type="button"
-                        aria-pressed={isRet}
-                        onClick={() => {
-                          setQtyDrafts((prev) => {
-                            const next = { ...prev };
-                            delete next[draftKey];
-                            return next;
-                          });
-                          onToggleReturn(item.productId, isRet);
-                        }}
-                        className={`inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold rounded-md border whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
-                          isRet
-                            ? 'bg-red-600 text-white border-red-600 hover:bg-red-700'
-                            : 'bg-amber-50 text-amber-900 border-amber-200 hover:bg-amber-100'
-                        }`}
-                      >
-                        <RotateCcw className="w-3 h-3 shrink-0" aria-hidden="true" />
-                        <span>{t.posReturnToggleBtn}</span>
-                      </button>
+                      <div className="flex items-center gap-1 shrink-0">
+                        {item.sellingType === 'both' && onSwitchSellingMode && (
+                          <div className="flex items-center p-0.5 bg-slate-100 rounded-md border border-slate-200 text-[10px] font-semibold">
+                            <button
+                              type="button"
+                              disabled={!canSwitchToPiece && item.sellingMode !== 'piece'}
+                              onClick={() => {
+                                setQtyDrafts((prev) => {
+                                  const next = { ...prev };
+                                  delete next[lineKey];
+                                  return next;
+                                });
+                                onSwitchSellingMode(
+                                  item.productId,
+                                  isRet,
+                                  item.sellingMode,
+                                  'piece'
+                                );
+                              }}
+                              className={`px-2 py-0.5 rounded transition-colors ${
+                                item.sellingMode === 'piece'
+                                  ? 'bg-teal-700 text-white'
+                                  : !canSwitchToPiece
+                                  ? 'text-slate-300 cursor-not-allowed'
+                                  : 'text-slate-600 hover:text-slate-900 cursor-pointer'
+                              }`}
+                            >
+                              {t.pieceModeShort}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setQtyDrafts((prev) => {
+                                  const next = { ...prev };
+                                  delete next[lineKey];
+                                  return next;
+                                });
+                                onSwitchSellingMode(
+                                  item.productId,
+                                  isRet,
+                                  item.sellingMode,
+                                  'weight'
+                                );
+                              }}
+                              className={`px-2 py-0.5 rounded transition-colors cursor-pointer ${
+                                item.sellingMode === 'weight'
+                                  ? 'bg-slate-900 text-white'
+                                  : 'text-slate-600 hover:text-slate-900'
+                              }`}
+                            >
+                              {t.weightModeShort}
+                            </button>
+                          </div>
+                        )}
+
+                        <button
+                          type="button"
+                          aria-pressed={isRet}
+                          onClick={() => {
+                            setQtyDrafts((prev) => {
+                              const next = { ...prev };
+                              delete next[lineKey];
+                              return next;
+                            });
+                            onToggleReturn(item.productId, isRet, item.sellingMode);
+                          }}
+                          className={`inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold rounded-md border whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                            isRet
+                              ? 'bg-red-600 text-white border-red-600 hover:bg-red-700'
+                              : 'bg-amber-50 text-amber-900 border-amber-200 hover:bg-amber-100'
+                          }`}
+                        >
+                          <RotateCcw className="w-3 h-3 shrink-0" aria-hidden="true" />
+                          <span>{t.posReturnToggleBtn}</span>
+                        </button>
+                      </div>
                     </div>
 
                     <div className="flex items-center justify-between gap-2">
@@ -1238,10 +1448,16 @@ export function PosBillingView({
                             onClick={() => {
                               setQtyDrafts((prev) => {
                                 const next = { ...prev };
-                                delete next[draftKey];
+                                delete next[lineKey];
                                 return next;
                               });
-                              onUpdateQuantity(item.productId, -1, isRet);
+                              setStockErrors((prev) => ({ ...prev, [lineKey]: false }));
+                              onUpdateQuantity(
+                                item.productId,
+                                -1,
+                                isRet,
+                                item.sellingMode
+                              );
                             }}
                             className="w-7 h-8 flex items-center justify-center text-slate-700 hover:bg-slate-100 rounded-s-lg transition-colors cursor-pointer"
                           >
@@ -1252,28 +1468,44 @@ export function PosBillingView({
                             inputMode="decimal"
                             step="any"
                             min="0.001"
-                            aria-label={`${t.qtyCol} (${unitLabel}) - ${name}`}
+                            aria-label={`${t.qtyCol} (${enteredUnitLabel}) - ${name}`}
                             title={t.customQtyHint}
                             value={displayQtyValue}
                             onChange={(e) => {
                               const raw = e.target.value;
-                              setQtyDrafts((prev) => ({ ...prev, [draftKey]: raw }));
+                              setQtyDrafts((prev) => ({ ...prev, [lineKey]: raw }));
                               const parsed = Number(raw);
                               if (Number.isFinite(parsed) && parsed > 0) {
+                                if (!isRet && prod) {
+                                  const desiredCalc = computeDualUnitLine({
+                                    product: prod,
+                                    sellingMode: item.sellingMode,
+                                    enteredQuantity: parsed,
+                                    enteredUnit: item.enteredUnit,
+                                  });
+                                  setStockErrors((prev) => ({
+                                    ...prev,
+                                    [lineKey]:
+                                      desiredCalc.stockQuantity >
+                                      maxAllowedForThisLine + 0.0001,
+                                  }));
+                                }
                                 onSetQuantity(
                                   item.productId,
                                   parsed,
                                   isRet,
-                                  item.enteredUnit
+                                  item.enteredUnit,
+                                  item.sellingMode
                                 );
                               }
                             }}
                             onBlur={() => {
                               setQtyDrafts((prev) => {
                                 const next = { ...prev };
-                                delete next[draftKey];
+                                delete next[lineKey];
                                 return next;
                               });
+                              setStockErrors((prev) => ({ ...prev, [lineKey]: false }));
                             }}
                             className={`w-16 h-8 px-1 text-center font-mono text-xs font-semibold bg-transparent focus:outline-none focus:bg-slate-50 tabular-nums ${
                               isRet ? 'text-red-700' : 'text-slate-900'
@@ -1286,10 +1518,16 @@ export function PosBillingView({
                             onClick={() => {
                               setQtyDrafts((prev) => {
                                 const next = { ...prev };
-                                delete next[draftKey];
+                                delete next[lineKey];
                                 return next;
                               });
-                              onUpdateQuantity(item.productId, 1, isRet);
+                              setStockErrors((prev) => ({ ...prev, [lineKey]: false }));
+                              onUpdateQuantity(
+                                item.productId,
+                                1,
+                                isRet,
+                                item.sellingMode
+                              );
                             }}
                             className={`w-7 h-8 flex items-center justify-center rounded-e-lg transition-colors ${
                               canIncrement
@@ -1309,7 +1547,7 @@ export function PosBillingView({
                               const nextUnit = e.target.value as SellingUnit;
                               setQtyDrafts((prev) => {
                                 const next = { ...prev };
-                                delete next[draftKey];
+                                delete next[lineKey];
                                 return next;
                               });
                               const currentInBase = item.quantity;
@@ -1323,7 +1561,8 @@ export function PosBillingView({
                                 item.productId,
                                 convertedVal > 0 ? convertedVal : 1,
                                 isRet,
-                                nextUnit
+                                nextUnit,
+                                item.sellingMode
                               );
                             }}
                             className="h-8 px-1.5 text-[11px] font-medium bg-slate-100 border border-slate-200 rounded-md text-slate-700"
@@ -1336,7 +1575,7 @@ export function PosBillingView({
                           </select>
                         ) : (
                           <span className="text-[11px] font-medium text-slate-600 px-1.5 py-0.5 rounded bg-slate-100 shrink-0">
-                            {unitLabel}
+                            {enteredUnitLabel}
                           </span>
                         )}
                       </div>
@@ -1355,10 +1594,10 @@ export function PosBillingView({
                           onClick={() => {
                             setQtyDrafts((prev) => {
                               const next = { ...prev };
-                              delete next[draftKey];
+                              delete next[lineKey];
                               return next;
                             });
-                            onRemoveFromCart(item.productId, isRet);
+                            onRemoveFromCart(item.productId, isRet, item.sellingMode);
                           }}
                           className="p-1 text-slate-400 hover:text-red-700 transition-colors cursor-pointer"
                         >
@@ -1366,6 +1605,18 @@ export function PosBillingView({
                         </button>
                       </div>
                     </div>
+
+                    {stockErrors[lineKey] && (
+                      <p className="text-[11px] font-medium text-red-700">
+                        {t.insufficientStockError} (
+                        {formatQuantityWithUnit(
+                          maxAllowedForThisLine,
+                          item.sellingUnit,
+                          lang
+                        )}
+                        )
+                      </p>
+                    )}
 
                     {/* Optional non-forced convenience chips & item discount */}
                     {(shortcuts.length > 0 || onSetCartItemDiscount) && (
@@ -1379,14 +1630,19 @@ export function PosBillingView({
                                 onClick={() => {
                                   setQtyDrafts((prev) => {
                                     const next = { ...prev };
-                                    delete next[draftKey];
+                                    delete next[lineKey];
                                     return next;
                                   });
+                                  setStockErrors((prev) => ({
+                                    ...prev,
+                                    [lineKey]: false,
+                                  }));
                                   onSetQuantity(
                                     item.productId,
                                     sc.quantity,
                                     isRet,
-                                    sc.unit
+                                    sc.unit,
+                                    item.sellingMode
                                   );
                                 }}
                                 className="px-1.5 py-0.5 rounded text-[10px] font-mono bg-slate-100 hover:bg-teal-50 text-slate-600 hover:text-teal-800 border border-slate-200 cursor-pointer"
@@ -1408,7 +1664,8 @@ export function PosBillingView({
                                 onSetCartItemDiscount(
                                   item.productId,
                                   isRet,
-                                  Math.max(0, Math.min(100, Number(e.target.value) || 0))
+                                  Math.max(0, Math.min(100, Number(e.target.value) || 0)),
+                                  item.sellingMode
                                 )
                               }
                               className="w-11 h-6 px-1 text-center font-mono border border-slate-200 rounded bg-slate-50 text-slate-800"

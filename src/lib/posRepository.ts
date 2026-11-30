@@ -76,7 +76,7 @@ import {
   setStaffSessionHeaderToken,
   supabase,
 } from './supabaseClient';
-import { normalizeSellingUnit, roundQuantity } from './unitUtils';
+import { isValidSellingType, normalizeSellingUnit, roundQuantity } from './unitUtils';
 
 async function getSupabaseAccessToken(forceRefresh = false): Promise<string | null> {
   if (!isSupabaseConfigured || !supabase) return null;
@@ -1639,6 +1639,10 @@ export async function signOutShopkeeper(): Promise<void> {
 // ---------- Data Sync API ----------
 
 function mapProductFromRow(row: Record<string, unknown>): Product {
+  const rawSellingType =
+    typeof row.selling_type === 'string' && isValidSellingType(row.selling_type)
+      ? row.selling_type
+      : undefined;
   return {
     id: String(row.id),
     sku: String(row.sku),
@@ -1657,6 +1661,23 @@ function mapProductFromRow(row: Record<string, unknown>): Product {
     cost: Number(row.cost_price ?? row.cost ?? 0),
     taxRate: Number(row.tax_rate ?? 0),
     sellingUnit: normalizeSellingUnit(row.selling_unit as string | undefined),
+    sellingType: rawSellingType,
+    piecePrice:
+      row.piece_price !== undefined && row.piece_price !== null
+        ? Number(row.piece_price)
+        : undefined,
+    weightPrice:
+      row.weight_price !== undefined && row.weight_price !== null
+        ? Number(row.weight_price)
+        : undefined,
+    packageSizeKg:
+      row.package_size_kg !== undefined && row.package_size_kg !== null
+        ? roundQuantity(Number(row.package_size_kg))
+        : undefined,
+    packageDescription:
+      typeof row.package_description === 'string' && row.package_description
+        ? row.package_description
+        : undefined,
     stock: roundQuantity(Number(row.stock ?? 0)),
     minStock:
       row.min_stock !== undefined && row.min_stock !== null
@@ -1686,7 +1707,7 @@ function mapProductFromRow(row: Record<string, unknown>): Product {
 function mapProductToRow(
   product: Product,
   userId: string,
-  schemaTier: 'extended' | 'selling_unit' | 'core' = 'extended'
+  schemaTier: 'dual_unit' | 'extended' | 'selling_unit' | 'core' = 'dual_unit'
 ) {
   const base = {
     id: product.id,
@@ -1708,7 +1729,7 @@ function mapProductToRow(
     selling_unit: normalizeSellingUnit(product.sellingUnit),
   };
   if (schemaTier === 'selling_unit') return withUnit;
-  return {
+  const withExtended = {
     ...withUnit,
     qr_code: product.qrCode ?? null,
     brand: product.brand ?? null,
@@ -1721,6 +1742,15 @@ function mapProductToRow(
     branch_id: product.branchId ?? null,
     branch_stock: product.branchStock ?? null,
   };
+  if (schemaTier === 'extended') return withExtended;
+  return {
+    ...withExtended,
+    selling_type: product.sellingType ?? null,
+    piece_price: product.piecePrice ?? null,
+    weight_price: product.weightPrice ?? null,
+    package_size_kg: product.packageSizeKg ?? null,
+    package_description: product.packageDescription ?? null,
+  };
 }
 
 async function upsertProductsCompat(
@@ -1730,20 +1760,27 @@ async function upsertProductsCompat(
   if (!supabase || products.length === 0) return { error: null };
   const first = await supabase
     .from('products')
-    .upsert(products.map((p) => mapProductToRow(p, userId, 'extended')), { onConflict: 'id' });
+    .upsert(products.map((p) => mapProductToRow(p, userId, 'dual_unit')), { onConflict: 'id' });
   if (!first.error) return { error: null };
   if (isMissingColumnError(first.error.message)) {
-    const second = await supabase
+    const extRes = await supabase
       .from('products')
-      .upsert(products.map((p) => mapProductToRow(p, userId, 'selling_unit')), { onConflict: 'id' });
-    if (!second.error) return { error: null };
-    if (isMissingColumnError(second.error.message)) {
-      const fallback = await supabase
+      .upsert(products.map((p) => mapProductToRow(p, userId, 'extended')), { onConflict: 'id' });
+    if (!extRes.error) return { error: null };
+    if (isMissingColumnError(extRes.error.message)) {
+      const second = await supabase
         .from('products')
-        .upsert(products.map((p) => mapProductToRow(p, userId, 'core')), { onConflict: 'id' });
-      return { error: fallback.error };
+        .upsert(products.map((p) => mapProductToRow(p, userId, 'selling_unit')), { onConflict: 'id' });
+      if (!second.error) return { error: null };
+      if (isMissingColumnError(second.error.message)) {
+        const fallback = await supabase
+          .from('products')
+          .upsert(products.map((p) => mapProductToRow(p, userId, 'core')), { onConflict: 'id' });
+        return { error: fallback.error };
+      }
+      return { error: second.error };
     }
-    return { error: second.error };
+    return { error: extRes.error };
   }
   return { error: first.error };
 }

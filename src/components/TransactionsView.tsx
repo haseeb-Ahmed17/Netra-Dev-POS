@@ -16,9 +16,11 @@ import {
   type TranslationStrings,
 } from '../i18n';
 import {
+  formatLineItemDisplayQuantity,
   formatQuantity,
   formatQuantityWithUnit,
   getUnitLabel,
+  roundCurrency,
   roundQuantity,
 } from '../lib/unitUtils';
 import type { Language, OrderRecord, PaymentMethod } from '../types';
@@ -28,7 +30,7 @@ export type ReturnResolutionMode = 'refund' | 'exchange';
 export interface ReturnRequestPayload {
   orderId: string;
   mode: ReturnResolutionMode;
-  items: { productId: string; quantity: number }[];
+  items: { productId: string; quantity: number; itemIndex?: number }[];
   reason: string;
 }
 
@@ -87,12 +89,12 @@ export function TransactionsView({
 
   const openReturnModal = (order: OrderRecord) => {
     const initialMap: Record<string, number> = {};
-    for (const item of order.items) {
-      const remaining = Math.max(0, item.quantity - (item.returnedQty ?? 0));
+    order.items.forEach((item, idx) => {
+      const remaining = Math.max(0, roundQuantity(item.quantity - (item.returnedQty ?? 0)));
       if (remaining > 0) {
-        initialMap[item.productId] = remaining;
+        initialMap[String(idx)] = remaining;
       }
-    }
+    });
     setSelectedQtys(initialMap);
     setReturnMode('refund');
     setReturnReason('');
@@ -105,33 +107,33 @@ export function TransactionsView({
     setReturnReason('');
   };
 
-  const toggleItemSelection = (productId: string, maxQty: number) => {
+  const toggleItemSelection = (lineKey: string, maxQty: number) => {
     if (maxQty <= 0) return;
     setSelectedQtys((prev) => {
-      const current = prev[productId] ?? 0;
+      const current = prev[lineKey] ?? 0;
       if (current > 0) {
         const next = { ...prev };
-        delete next[productId];
+        delete next[lineKey];
         return next;
       }
-      return { ...prev, [productId]: maxQty };
+      return { ...prev, [lineKey]: maxQty };
     });
   };
 
-  const setItemQty = (productId: string, nextQty: number, maxQty: number) => {
+  const setItemQty = (lineKey: string, nextQty: number, maxQty: number) => {
     if (maxQty <= 0) return;
     const rounded = roundQuantity(nextQty);
     if (!Number.isFinite(rounded) || rounded <= 0) {
       setSelectedQtys((prev) => {
         const next = { ...prev };
-        delete next[productId];
+        delete next[lineKey];
         return next;
       });
       return;
     }
     setSelectedQtys((prev) => ({
       ...prev,
-      [productId]: Math.min(roundQuantity(maxQty), Math.max(0.001, rounded)),
+      [lineKey]: Math.min(roundQuantity(maxQty), Math.max(0.001, rounded)),
     }));
   };
 
@@ -146,7 +148,7 @@ export function TransactionsView({
     let returnedTax = 0;
     const discountFactor = 1 - returnOrder.discountPercent / 100;
 
-    for (const item of returnOrder.items) {
+    returnOrder.items.forEach((item, idx) => {
       const remaining = Math.max(
         0,
         roundQuantity(item.quantity - (item.returnedQty ?? 0))
@@ -155,16 +157,21 @@ export function TransactionsView({
 
       const qty = Math.min(
         remaining,
-        Math.max(0, roundQuantity(selectedQtys[item.productId] ?? 0))
+        Math.max(0, roundQuantity(selectedQtys[String(idx)] ?? 0))
       );
       if (qty > 0) {
         totalUnits = roundQuantity(totalUnits + qty);
-        const lineSub = item.unitPrice * qty;
+        const lineSub =
+          qty >= item.quantity && (item.returnedQty ?? 0) === 0
+            ? roundCurrency(item.lineTotal)
+            : item.quantity > 0
+            ? roundCurrency((item.lineTotal / item.quantity) * qty)
+            : roundCurrency(item.unitPrice * qty);
         returnedSubtotal += lineSub;
         const discountedLine = lineSub * discountFactor;
         returnedTax += discountedLine * ((item.taxRate ?? 0) / 100);
       }
-    }
+    });
 
     if (returnMode === 'exchange' || totalUnits === 0) {
       return { totalUnits, deductionAmount: 0 };
@@ -186,9 +193,13 @@ export function TransactionsView({
     e.preventDefault();
     if (!returnOrder || returnSummary.totalUnits <= 0) return;
 
-    const itemsToReturn = Object.entries(selectedQtys)
-      .filter(([, qty]) => qty > 0)
-      .map(([productId, quantity]) => ({ productId, quantity }));
+    const itemsToReturn = returnOrder.items
+      .map((item, idx) => ({
+        productId: item.productId,
+        quantity: roundQuantity(selectedQtys[String(idx)] ?? 0),
+        itemIndex: idx,
+      }))
+      .filter((entry) => entry.quantity > 0);
 
     if (itemsToReturn.length === 0) return;
 
@@ -514,20 +525,27 @@ export function TransactionsView({
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100">
-                      {returnOrder.items.map((item) => {
+                      {returnOrder.items.map((item, idx) => {
+                        const lineKey = String(idx);
                         const alreadyReturned = roundQuantity(item.returnedQty ?? 0);
                         const remaining = Math.max(
                           0,
                           roundQuantity(item.quantity - alreadyReturned)
                         );
-                        const selectedQty = selectedQtys[item.productId] ?? 0;
+                        const selectedQty = selectedQtys[lineKey] ?? 0;
                         const isChecked = selectedQty > 0;
                         const itemName = lang === 'ur' ? item.nameUr : item.nameEn;
                         const unitLabel = getUnitLabel(item.sellingUnit, lang);
+                        const displayRate = item.enteredUnitPrice ?? item.unitPrice;
+                        const rateUnitLabel =
+                          item.sellingMode === 'piece' &&
+                          (item.sellingUnit === 'kg' || item.sellingUnit === 'g')
+                            ? getUnitLabel('piece', lang)
+                            : unitLabel;
 
                         return (
                           <tr
-                            key={item.productId}
+                            key={`${item.productId}-${idx}`}
                             className={remaining === 0 ? 'bg-slate-50/70 opacity-60' : ''}
                           >
                             <td className="py-2.5 px-3">
@@ -536,7 +554,7 @@ export function TransactionsView({
                                 disabled={remaining === 0}
                                 checked={isChecked}
                                 onChange={() =>
-                                  toggleItemSelection(item.productId, remaining)
+                                  toggleItemSelection(lineKey, remaining)
                                 }
                                 aria-label={itemName}
                                 className="w-4 h-4 accent-teal-700 rounded cursor-pointer disabled:cursor-not-allowed"
@@ -548,6 +566,7 @@ export function TransactionsView({
                               </div>
                               <div className="text-[11px] font-mono text-slate-400">
                                 {item.sku}
+                                {item.sellingMode ? ` · ${item.sellingMode}` : ''}
                                 {alreadyReturned > 0 && (
                                   <span className="ms-2 text-amber-700">
                                     · {t.alreadyReturnedLabel}:{' '}
@@ -561,14 +580,22 @@ export function TransactionsView({
                               </div>
                             </td>
                             <td className="py-2.5 px-3 text-end font-mono text-slate-700 tabular-nums whitespace-nowrap">
-                              {formatCurrency(item.unitPrice, lang)} / {unitLabel}
+                              {formatCurrency(displayRate, lang)} / {rateUnitLabel}
                             </td>
                             <td className="py-2.5 px-3 text-end font-mono text-slate-700 tabular-nums whitespace-nowrap">
-                              {formatQuantityWithUnit(
-                                item.quantity,
-                                item.sellingUnit,
-                                lang
-                              )}
+                              <div>{formatLineItemDisplayQuantity(item, lang)}</div>
+                              {item.enteredUnit &&
+                                item.enteredUnit !== item.sellingUnit && (
+                                  <div className="text-[10px] text-slate-400">
+                                    (
+                                    {formatQuantityWithUnit(
+                                      item.quantity,
+                                      item.sellingUnit,
+                                      lang
+                                    )}
+                                    )
+                                  </div>
+                                )}
                             </td>
                             <td className="py-2.5 px-3 text-end">
                               {remaining === 0 ? (
@@ -581,7 +608,7 @@ export function TransactionsView({
                                     type="button"
                                     onClick={() =>
                                       setItemQty(
-                                        item.productId,
+                                        lineKey,
                                         roundQuantity(selectedQty - 1),
                                         remaining
                                       )
@@ -598,7 +625,7 @@ export function TransactionsView({
                                     value={selectedQty}
                                     onChange={(e) =>
                                       setItemQty(
-                                        item.productId,
+                                        lineKey,
                                         Number(e.target.value) || 0,
                                         remaining
                                       )
@@ -610,7 +637,7 @@ export function TransactionsView({
                                     disabled={selectedQty >= remaining}
                                     onClick={() =>
                                       setItemQty(
-                                        item.productId,
+                                        lineKey,
                                         roundQuantity(selectedQty + 1),
                                         remaining
                                       )

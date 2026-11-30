@@ -1,5 +1,11 @@
-import type { CategoryId, Product } from '../types';
-import { isValidSellingUnit, normalizeSellingUnit, roundCurrency, roundQuantity } from './unitUtils';
+import type { CategoryId, Product, SellingType } from '../types';
+import {
+  isValidSellingType,
+  isValidSellingUnit,
+  normalizeSellingUnit,
+  roundCurrency,
+  roundQuantity,
+} from './unitUtils';
 
 function escapeCsvCell(value: string | number | undefined): string {
   const str = value === undefined || value === null ? '' : String(value);
@@ -19,6 +25,11 @@ export const PRODUCT_CSV_HEADERS = [
   'brand',
   'variant',
   'sellingUnit',
+  'sellingType',
+  'piecePrice',
+  'weightPrice',
+  'packageSizeKg',
+  'packageDescription',
   'cost',
   'price',
   'wholesalePrice',
@@ -44,6 +55,11 @@ export function exportProductsToCsv(products: Product[]): string {
         escapeCsvCell(p.brand ?? ''),
         escapeCsvCell(p.variant ?? ''),
         escapeCsvCell(normalizeSellingUnit(p.sellingUnit)),
+        escapeCsvCell(p.sellingType ?? ''),
+        escapeCsvCell(p.piecePrice ?? ''),
+        escapeCsvCell(p.weightPrice ?? ''),
+        escapeCsvCell(p.packageSizeKg ?? ''),
+        escapeCsvCell(p.packageDescription ?? ''),
         escapeCsvCell(p.cost),
         escapeCsvCell(p.price),
         escapeCsvCell(p.wholesalePrice ?? ''),
@@ -121,6 +137,11 @@ export interface ImportedProductDraft {
   brand?: string;
   variant?: string;
   sellingUnit: Product['sellingUnit'];
+  sellingType?: SellingType;
+  piecePrice?: number;
+  weightPrice?: number;
+  packageSizeKg?: number;
+  packageDescription?: string;
   cost: number;
   price: number;
   wholesalePrice?: number;
@@ -166,6 +187,12 @@ export function parseProductsFromCsv(csvText: string): {
       continue;
     }
 
+    const rawSellingType = get('sellingType').toLowerCase();
+    if (rawSellingType && !isValidSellingType(rawSellingType)) {
+      errors.push(`Row ${r + 1} (${nameEn}): invalid sellingType "${rawSellingType}".`);
+      continue;
+    }
+
     const rawCat = (get('category') || 'pantry').toLowerCase();
     const category: Exclude<CategoryId, 'all'> =
       rawCat === 'beverages' || rawCat === 'bakery' || rawCat === 'pantry'
@@ -173,6 +200,20 @@ export function parseProductsFromCsv(csvText: string): {
         : 'pantry';
 
     const price = roundCurrency(Number(get('price')) || 0);
+    const piecePriceRaw = get('piecePrice');
+    const weightPriceRaw = get('weightPrice');
+    const packageSizeKgRaw = get('packageSizeKg');
+    const piecePrice = piecePriceRaw ? roundCurrency(Math.max(0, Number(piecePriceRaw) || 0)) : undefined;
+    const weightPrice = weightPriceRaw ? roundCurrency(Math.max(0, Number(weightPriceRaw) || 0)) : undefined;
+    const packageSizeKg = packageSizeKgRaw
+      ? Math.max(0, roundQuantity(Number(packageSizeKgRaw) || 0))
+      : undefined;
+    const sellingType = isValidSellingType(rawSellingType) ? rawSellingType : undefined;
+    const effectiveUnit =
+      sellingType === 'both' || sellingType === 'weight'
+        ? normalizeSellingUnit(rawUnit || 'kg')
+        : normalizeSellingUnit(rawUnit || 'piece');
+
     const cost = roundCurrency(Number(get('cost')) || 0);
     const wholesaleRaw = get('wholesalePrice');
     const wholesalePrice = wholesaleRaw ? roundCurrency(Number(wholesaleRaw) || 0) : undefined;
@@ -189,9 +230,14 @@ export function parseProductsFromCsv(csvText: string): {
       category,
       brand: get('brand') || undefined,
       variant: get('variant') || undefined,
-      sellingUnit: normalizeSellingUnit(rawUnit || 'piece'),
+      sellingUnit: effectiveUnit,
+      sellingType,
+      piecePrice,
+      weightPrice,
+      packageSizeKg: packageSizeKg && packageSizeKg > 0 ? packageSizeKg : undefined,
+      packageDescription: get('packageDescription') || undefined,
       cost,
-      price,
+      price: price > 0 ? price : weightPrice ?? piecePrice ?? 0,
       wholesalePrice,
       taxRate: Math.max(0, Number(get('taxRate')) || 0),
       stock,
@@ -204,3 +250,4 @@ export function parseProductsFromCsv(csvText: string): {
 
   return { valid, errors };
 }
+

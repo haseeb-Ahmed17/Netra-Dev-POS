@@ -30,12 +30,18 @@ import {
 import { uploadProductImage } from '../lib/posRepository';
 import {
   SELLING_UNITS,
+  areUnitsCompatible,
+  convertCompatibleQuantity,
   formatQuantity,
   formatQuantityWithUnit,
+  getPackageSizeInBaseUnit,
+  getProductPiecePrice,
+  getProductWeightPricePerKg,
   getUnitLabel,
   getUnitOptionLabel,
   isValidSellingUnit,
   normalizeSellingUnit,
+  resolveSellingType,
   roundQuantity,
 } from '../lib/unitUtils';
 import type {
@@ -44,6 +50,7 @@ import type {
   InventoryAdjustment,
   Language,
   Product,
+  SellingType,
   SellingUnit,
 } from '../types';
 import { BarcodeStickerModal } from './BarcodeStickerModal';
@@ -77,10 +84,15 @@ type ProductFormState = {
   category: Exclude<CategoryId, 'all'>;
   brand: string;
   variant: string;
+  sellingType: SellingType;
   sellingUnit: SellingUnit | '';
   barcode: string;
   qrCode: string;
   price: string;
+  piecePrice: string;
+  weightPrice: string;
+  packageSizeKg: string;
+  packageDescription: string;
   wholesalePrice: string;
   cost: string;
   taxRate: string;
@@ -98,10 +110,15 @@ const EMPTY_FORM: ProductFormState = {
   category: 'pantry',
   brand: '',
   variant: '',
+  sellingType: 'piece',
   sellingUnit: '',
   barcode: '',
   qrCode: '',
   price: '',
+  piecePrice: '',
+  weightPrice: '',
+  packageSizeKg: '',
+  packageDescription: '',
   wholesalePrice: '',
   cost: '',
   taxRate: '0',
@@ -112,6 +129,9 @@ const EMPTY_FORM: ProductFormState = {
   expiryDate: '',
   image: '',
 };
+
+const PACKAGE_DESC_PRESETS = ['1kg bag', '5kg bag', '10kg bag', '50kg bag'] as const;
+const PACKAGE_SIZE_PRESETS = [1, 5, 10, 25, 50] as const;
 
 function getExpiryStatus(expiryDate?: string): 'expired' | 'expiring_soon' | null {
   if (!expiryDate) return null;
@@ -193,6 +213,7 @@ export function InventoryView({
   const [adjustType, setAdjustType] = useState<AdjustmentType>('Damaged');
   const [adjustDirection, setAdjustDirection] = useState<'add' | 'remove'>('remove');
   const [adjustQty, setAdjustQty] = useState<string>('1');
+  const [adjustUnit, setAdjustUnit] = useState<string>('base');
   const [adjustReason, setAdjustReason] = useState<string>('');
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -235,11 +256,44 @@ export function InventoryView({
     });
   }, [products, searchQuery, stockFilter]);
 
-  const liveSalePrice = Math.max(0, Number(form.price) || 0);
+  const liveSalePrice =
+    form.sellingType === 'both'
+      ? Math.max(0, Number(form.weightPrice) || Number(form.price) || 0)
+      : Math.max(0, Number(form.price) || 0);
   const liveCostPrice = Math.max(0, Number(form.cost) || 0);
   const liveProfitAmount = liveSalePrice - liveCostPrice;
   const liveProfitMargin =
     liveSalePrice > 0 ? (liveProfitAmount / liveSalePrice) * 100 : 0;
+
+  const handleSellingTypeChange = (nextType: SellingType) => {
+    setFormError(null);
+    setForm((prev) => {
+      let nextUnit = prev.sellingUnit;
+      if (nextType === 'both') {
+        nextUnit = 'kg';
+      } else if (nextType === 'weight') {
+        nextUnit = prev.sellingUnit === 'kg' || prev.sellingUnit === 'g' ? prev.sellingUnit : 'kg';
+      } else if (nextType === 'piece') {
+        nextUnit =
+          prev.sellingUnit === 'kg' || prev.sellingUnit === 'g' || !prev.sellingUnit
+            ? 'piece'
+            : prev.sellingUnit;
+      }
+
+      const nextWeightPrice =
+        nextType === 'both' ? prev.weightPrice || prev.price : prev.weightPrice;
+      const nextPiecePrice =
+        nextType === 'both' ? prev.piecePrice : prev.piecePrice || prev.price;
+
+      return {
+        ...prev,
+        sellingType: nextType,
+        sellingUnit: nextUnit,
+        piecePrice: nextPiecePrice,
+        weightPrice: nextWeightPrice,
+      };
+    });
+  };
 
   const openAddModal = () => {
     setEditingProductId(null);
@@ -256,16 +310,35 @@ export function InventoryView({
     setEditingProductId(product.id);
     setFormError(null);
     setUploadError(null);
+    const resolvedType = resolveSellingType(product);
     setForm({
       nameEn: product.nameEn,
       nameUr: product.nameUr,
       category: product.category,
       brand: product.brand ?? '',
       variant: product.variant ?? '',
+      sellingType: resolvedType,
       sellingUnit: normalizeSellingUnit(product.sellingUnit),
       barcode: product.barcode || product.sku,
       qrCode: product.qrCode ?? '',
       price: String(product.price),
+      piecePrice:
+        product.piecePrice !== undefined
+          ? String(product.piecePrice)
+          : resolvedType === 'piece'
+          ? String(product.price)
+          : '',
+      weightPrice:
+        product.weightPrice !== undefined
+          ? String(product.weightPrice)
+          : resolvedType === 'weight' || resolvedType === 'both'
+          ? String(product.price)
+          : '',
+      packageSizeKg:
+        product.packageSizeKg !== undefined && product.packageSizeKg > 0
+          ? String(product.packageSizeKg)
+          : '',
+      packageDescription: product.packageDescription ?? '',
       wholesalePrice:
         product.wholesalePrice !== undefined ? String(product.wholesalePrice) : '',
       cost: String(product.cost),
@@ -316,13 +389,58 @@ export function InventoryView({
     const cleanNameEn = form.nameEn.trim();
     if (!cleanNameEn) return;
 
-    if (!isValidSellingUnit(form.sellingUnit)) {
+    const effectiveSellingUnit =
+      form.sellingType === 'both' ? 'kg' : form.sellingUnit;
+
+    if (!isValidSellingUnit(effectiveSellingUnit)) {
       setFormError(t.sellingUnitRequiredError);
       return;
     }
 
     const cleanNameUr = form.nameUr.trim() || cleanNameEn;
-    const priceNum = Math.max(0, Number(form.price) || 0);
+    let priceNum = Math.max(0, Number(form.price) || 0);
+    let piecePriceNum: number | undefined;
+    let weightPriceNum: number | undefined;
+    let packageSizeKgNum: number | undefined;
+    const cleanPkgDesc = form.packageDescription.trim() || undefined;
+
+    if (form.sellingType === 'both') {
+      const pPrice = Number(form.piecePrice);
+      const wPrice = Number(form.weightPrice);
+      const pkgKg = Number(form.packageSizeKg);
+      if (
+        !Number.isFinite(pPrice) ||
+        pPrice <= 0 ||
+        !Number.isFinite(wPrice) ||
+        wPrice <= 0 ||
+        !Number.isFinite(pkgKg) ||
+        pkgKg <= 0
+      ) {
+        setFormError(t.dualUnitRequiredError);
+        return;
+      }
+      piecePriceNum = pPrice;
+      weightPriceNum = wPrice;
+      packageSizeKgNum = roundQuantity(pkgKg);
+      priceNum = wPrice;
+    } else if (form.sellingType === 'piece') {
+      if (!Number.isFinite(priceNum) || priceNum <= 0) {
+        setFormError(t.dualUnitRequiredError);
+        return;
+      }
+      piecePriceNum = priceNum;
+      weightPriceNum = undefined;
+      packageSizeKgNum = undefined;
+    } else {
+      if (!Number.isFinite(priceNum) || priceNum <= 0) {
+        setFormError(t.dualUnitRequiredError);
+        return;
+      }
+      piecePriceNum = undefined;
+      weightPriceNum = effectiveSellingUnit === 'kg' ? priceNum : undefined;
+      packageSizeKgNum = undefined;
+    }
+
     const wholesaleNum =
       form.wholesalePrice.trim() !== ''
         ? Math.max(0, Number(form.wholesalePrice) || 0)
@@ -346,6 +464,11 @@ export function InventoryView({
       brand: form.brand.trim() || undefined,
       variant: form.variant.trim() || undefined,
       qrCode: form.qrCode.trim() || undefined,
+      sellingType: form.sellingType,
+      piecePrice: piecePriceNum,
+      weightPrice: weightPriceNum,
+      packageSizeKg: packageSizeKgNum,
+      packageDescription: form.sellingType === 'weight' ? undefined : cleanPkgDesc,
       wholesalePrice: wholesaleNum,
       minStock: minStockNum,
       reorderLevel: reorderNum,
@@ -361,7 +484,7 @@ export function InventoryView({
         nameEn: cleanNameEn,
         nameUr: cleanNameUr,
         category: form.category,
-        sellingUnit: form.sellingUnit,
+        sellingUnit: effectiveSellingUnit,
         price: priceNum,
         cost: costNum,
         taxRate: taxNum,
@@ -377,7 +500,7 @@ export function InventoryView({
           nameEn: cleanNameEn,
           nameUr: cleanNameUr,
           category: form.category,
-          sellingUnit: form.sellingUnit,
+          sellingUnit: effectiveSellingUnit,
           barcode: cleanBarcode,
           price: priceNum,
           cost: costNum,
@@ -428,6 +551,11 @@ export function InventoryView({
           brand: item.brand,
           variant: item.variant,
           sellingUnit: item.sellingUnit,
+          sellingType: item.sellingType,
+          piecePrice: item.piecePrice,
+          weightPrice: item.weightPrice,
+          packageSizeKg: item.packageSizeKg,
+          packageDescription: item.packageDescription,
           cost: item.cost,
           price: item.price,
           wholesalePrice: item.wholesalePrice,
@@ -491,6 +619,7 @@ export function InventoryView({
     setAdjustType('Damaged');
     setAdjustDirection('remove');
     setAdjustQty('1');
+    setAdjustUnit('base');
     setAdjustReason('');
     setShowAdjustModal(true);
   };
@@ -501,16 +630,36 @@ export function InventoryView({
     [products, adjustProductId]
   );
 
-  const adjustQtyNum = Math.max(0, roundQuantity(Number(adjustQty) || 0));
+  const adjustQtyRawNum = Math.max(0, Number(adjustQty) || 0);
+  const adjustBaseMagnitude = useMemo(() => {
+    if (!selectedAdjustProduct || adjustQtyRawNum <= 0) return 0;
+    const baseUnit = normalizeSellingUnit(selectedAdjustProduct.sellingUnit);
+    if (adjustUnit === 'piece_pkg') {
+      return roundQuantity(
+        adjustQtyRawNum * getPackageSizeInBaseUnit(selectedAdjustProduct)
+      );
+    }
+    if (
+      adjustUnit !== 'base' &&
+      isValidSellingUnit(adjustUnit) &&
+      areUnitsCompatible(adjustUnit, baseUnit)
+    ) {
+      return roundQuantity(
+        convertCompatibleQuantity(adjustQtyRawNum, adjustUnit, baseUnit)
+      );
+    }
+    return roundQuantity(adjustQtyRawNum);
+  }, [selectedAdjustProduct, adjustQtyRawNum, adjustUnit]);
+
   const signedAdjustDelta =
-    adjustDirection === 'add' ? adjustQtyNum : -adjustQtyNum;
+    adjustDirection === 'add' ? adjustBaseMagnitude : -adjustBaseMagnitude;
   const previewNewStock = selectedAdjustProduct
     ? Math.max(0, roundQuantity(selectedAdjustProduct.stock + signedAdjustDelta))
     : 0;
 
   const handleSubmitAdjustment = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!selectedAdjustProduct || adjustQtyNum <= 0) return;
+    if (!selectedAdjustProduct || adjustBaseMagnitude <= 0) return;
 
     onRecordAdjustment({
       productId: selectedAdjustProduct.id,
@@ -521,6 +670,7 @@ export function InventoryView({
 
     setShowAdjustModal(false);
     setAdjustQty('1');
+    setAdjustUnit('base');
     setAdjustReason('');
   };
 
@@ -781,6 +931,9 @@ export function InventoryView({
                               <span className="font-mono">{product.sku}</span>
                               {product.brand ? ` · ${product.brand}` : ''}
                               {product.variant ? ` (${product.variant})` : ''}
+                              {product.packageDescription
+                                ? ` · ${product.packageDescription}`
+                                : ''}
                             </div>
                             {(product.batchNumber || product.expiryDate) && (
                               <div className="text-[11px] font-mono text-slate-400">
@@ -799,11 +952,40 @@ export function InventoryView({
                         {formatCurrency(product.cost, lang)}
                       </td>
                       <td className="py-3 px-4 text-end font-mono font-semibold text-slate-900 tabular-nums whitespace-nowrap">
-                        {formatCurrency(product.price, lang)}
-                        <span className="text-[11px] font-normal text-slate-500">
-                          {' '}
-                          / {getUnitLabel(product.sellingUnit, lang)}
-                        </span>
+                        {resolveSellingType(product) === 'both' ? (
+                          <div className="space-y-0.5">
+                            <div>
+                              {formatCurrency(getProductPiecePrice(product), lang)}
+                              <span className="text-[11px] font-normal text-slate-500">
+                                {' '}
+                                / {t.pieceModeShort}
+                                {product.packageSizeKg
+                                  ? ` (${formatQuantity(product.packageSizeKg)} kg)`
+                                  : ''}
+                              </span>
+                            </div>
+                            <div className="text-xs text-teal-800">
+                              {formatCurrency(getProductWeightPricePerKg(product), lang)}
+                              <span className="text-[11px] font-normal text-slate-500">
+                                {' '}
+                                / {getUnitLabel(product.sellingUnit, lang)}
+                              </span>
+                            </div>
+                          </div>
+                        ) : (
+                          <div>
+                            {formatCurrency(product.price, lang)}
+                            <span className="text-[11px] font-normal text-slate-500">
+                              {' '}
+                              / {getUnitLabel(product.sellingUnit, lang)}
+                            </span>
+                            {product.packageDescription && (
+                              <div className="text-[10px] font-sans font-normal text-slate-500">
+                                {product.packageDescription}
+                              </div>
+                            )}
+                          </div>
+                        )}
                       </td>
                       <td className="py-3 px-4 text-end font-mono text-xs text-slate-600 tabular-nums whitespace-nowrap">
                         {product.taxRate ?? 0}%
@@ -1113,6 +1295,38 @@ export function InventoryView({
                 </div>
               </div>
 
+              {/* Selling Type Selector (Per Piece / Per Weight / Both) */}
+              <div>
+                <span className="block text-xs font-medium text-slate-700 mb-1.5">
+                  {t.sellingTypeLabel} *
+                </span>
+                <div className="grid grid-cols-3 gap-1.5 p-1 bg-slate-100 rounded-lg">
+                  {(
+                    [
+                      ['piece', t.sellingTypePieceLabel],
+                      ['weight', t.sellingTypeWeightLabel],
+                      ['both', t.sellingTypeBothLabel],
+                    ] as const
+                  ).map(([typeVal, typeLabel]) => {
+                    const active = form.sellingType === typeVal;
+                    return (
+                      <button
+                        key={typeVal}
+                        type="button"
+                        onClick={() => handleSellingTypeChange(typeVal)}
+                        className={`py-2 px-3 text-xs font-semibold rounded-md transition-colors cursor-pointer ${
+                          active
+                            ? 'bg-teal-700 text-white shadow-xs'
+                            : 'text-slate-700 hover:bg-white/70'
+                        }`}
+                      >
+                        {typeLabel}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
               {/* Category, Selling Unit, Stock Quantity & Tax % */}
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
                 <div>
@@ -1150,6 +1364,7 @@ export function InventoryView({
                     id="prod-selling-unit"
                     required
                     value={form.sellingUnit}
+                    disabled={form.sellingType === 'both'}
                     onChange={(e) => {
                       setFormError(null);
                       setForm((f) => ({
@@ -1157,7 +1372,7 @@ export function InventoryView({
                         sellingUnit: e.target.value as SellingUnit | '',
                       }));
                     }}
-                    className="w-full h-10 px-3 text-sm bg-slate-50 border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:border-teal-700 focus:bg-white"
+                    className="w-full h-10 px-3 text-sm bg-slate-50 border border-slate-200 rounded-lg text-slate-900 disabled:opacity-70 focus:outline-none focus:border-teal-700 focus:bg-white"
                   >
                     <option value="" disabled>
                       {t.selectUnitPlaceholder}
@@ -1212,46 +1427,238 @@ export function InventoryView({
                 </div>
               </div>
 
-              {/* Cost Price (Kharid), Sale Price (Farokht) & Live Profit Readout */}
+              {/* Cost Price, Selling Mode Pricing & Package Config */}
               <div className="space-y-3">
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                  <div>
-                    <label
-                      htmlFor="prod-cost"
-                      className="block text-xs font-medium text-slate-700 mb-1"
-                    >
-                      {t.costPriceLabel}
-                    </label>
-                    <input
-                      id="prod-cost"
-                      type="number"
-                      min={0}
-                      value={form.cost}
-                      onChange={(e) => setForm((f) => ({ ...f, cost: e.target.value }))}
-                      placeholder="0"
-                      className="w-full h-10 px-3 text-sm font-mono tabular-nums bg-slate-50 border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:border-teal-700 focus:bg-white"
-                    />
-                  </div>
+                {form.sellingType === 'both' ? (
+                  <div className="p-4 rounded-xl bg-teal-50/50 border border-teal-200 space-y-3">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                      <div>
+                        <label
+                          htmlFor="prod-cost"
+                          className="block text-xs font-medium text-slate-700 mb-1"
+                        >
+                          {t.costPriceLabel} (/kg)
+                        </label>
+                        <input
+                          id="prod-cost"
+                          type="number"
+                          min={0}
+                          step="any"
+                          value={form.cost}
+                          onChange={(e) => setForm((f) => ({ ...f, cost: e.target.value }))}
+                          placeholder="0"
+                          className="w-full h-10 px-3 text-sm font-mono tabular-nums bg-white border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:border-teal-700"
+                        />
+                      </div>
 
-                  <div>
-                    <label
-                      htmlFor="prod-price"
-                      className="block text-xs font-medium text-slate-700 mb-1"
-                    >
-                      {t.retailPriceLabel}
-                    </label>
-                    <input
-                      id="prod-price"
-                      type="number"
-                      min={1}
-                      required
-                      value={form.price}
-                      onChange={(e) => setForm((f) => ({ ...f, price: e.target.value }))}
-                      placeholder="0"
-                      className="w-full h-10 px-3 text-sm font-mono tabular-nums bg-slate-50 border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:border-teal-700 focus:bg-white"
-                    />
+                      <div>
+                        <label
+                          htmlFor="prod-piece-price"
+                          className="block text-xs font-medium text-slate-700 mb-1"
+                        >
+                          {t.piecePriceLabel} *
+                        </label>
+                        <input
+                          id="prod-piece-price"
+                          type="number"
+                          min={1}
+                          step="any"
+                          required
+                          value={form.piecePrice}
+                          onChange={(e) =>
+                            setForm((f) => ({ ...f, piecePrice: e.target.value }))
+                          }
+                          placeholder="3200"
+                          className="w-full h-10 px-3 text-sm font-mono tabular-nums bg-white border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:border-teal-700"
+                        />
+                      </div>
+
+                      <div>
+                        <label
+                          htmlFor="prod-weight-price"
+                          className="block text-xs font-medium text-slate-700 mb-1"
+                        >
+                          {t.weightPricePerKgLabel} *
+                        </label>
+                        <input
+                          id="prod-weight-price"
+                          type="number"
+                          min={1}
+                          step="any"
+                          required
+                          value={form.weightPrice}
+                          onChange={(e) =>
+                            setForm((f) => ({
+                              ...f,
+                              weightPrice: e.target.value,
+                              price: e.target.value,
+                            }))
+                          }
+                          placeholder="350"
+                          className="w-full h-10 px-3 text-sm font-mono tabular-nums bg-white border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:border-teal-700"
+                        />
+                      </div>
+
+                      <div>
+                        <label
+                          htmlFor="prod-package-size-kg"
+                          className="block text-xs font-medium text-slate-700 mb-1"
+                        >
+                          {t.packageSizeKgLabel} *
+                        </label>
+                        <input
+                          id="prod-package-size-kg"
+                          type="number"
+                          min="0.001"
+                          step="any"
+                          required
+                          value={form.packageSizeKg}
+                          onChange={(e) =>
+                            setForm((f) => ({ ...f, packageSizeKg: e.target.value }))
+                          }
+                          placeholder="10"
+                          className="w-full h-10 px-3 text-sm font-mono tabular-nums bg-white border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:border-teal-700"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-end">
+                      <div>
+                        <label
+                          htmlFor="prod-package-desc"
+                          className="block text-xs font-medium text-slate-700 mb-1"
+                        >
+                          {t.packageDescLabel}
+                        </label>
+                        <input
+                          id="prod-package-desc"
+                          type="text"
+                          value={form.packageDescription}
+                          onChange={(e) =>
+                            setForm((f) => ({
+                              ...f,
+                              packageDescription: e.target.value,
+                            }))
+                          }
+                          placeholder={t.packageDescPlaceholder}
+                          className="w-full h-9 px-3 text-xs bg-white border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:border-teal-700"
+                        />
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {PACKAGE_SIZE_PRESETS.map((kgVal) => (
+                          <button
+                            key={kgVal}
+                            type="button"
+                            onClick={() =>
+                              setForm((f) => ({
+                                ...f,
+                                packageSizeKg: String(kgVal),
+                                packageDescription:
+                                  f.packageDescription || `${kgVal}kg bag`,
+                              }))
+                            }
+                            className="px-2 py-1 text-[11px] font-mono bg-white border border-teal-200 hover:bg-teal-100 text-teal-900 rounded cursor-pointer"
+                          >
+                            {kgVal}kg
+                          </button>
+                        ))}
+                        {Number(form.packageSizeKg) > 0 && (
+                          <span className="text-[11px] font-medium text-teal-800 ms-1">
+                            1 {t.pieceModeShort} = {formatQuantity(Number(form.packageSizeKg))} kg
+                          </span>
+                        )}
+                      </div>
+                    </div>
                   </div>
-                </div>
+                ) : (
+                  <div className="space-y-3">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                      <div>
+                        <label
+                          htmlFor="prod-cost"
+                          className="block text-xs font-medium text-slate-700 mb-1"
+                        >
+                          {t.costPriceLabel}
+                        </label>
+                        <input
+                          id="prod-cost"
+                          type="number"
+                          min={0}
+                          step="any"
+                          value={form.cost}
+                          onChange={(e) => setForm((f) => ({ ...f, cost: e.target.value }))}
+                          placeholder="0"
+                          className="w-full h-10 px-3 text-sm font-mono tabular-nums bg-slate-50 border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:border-teal-700 focus:bg-white"
+                        />
+                      </div>
+
+                      <div>
+                        <label
+                          htmlFor="prod-price"
+                          className="block text-xs font-medium text-slate-700 mb-1"
+                        >
+                          {form.sellingType === 'weight'
+                            ? form.sellingUnit === 'kg'
+                              ? t.weightPricePerKgLabel
+                              : t.retailPriceLabel
+                            : t.piecePriceLabel}
+                        </label>
+                        <input
+                          id="prod-price"
+                          type="number"
+                          min={1}
+                          step="any"
+                          required
+                          value={form.price}
+                          onChange={(e) => setForm((f) => ({ ...f, price: e.target.value }))}
+                          placeholder="0"
+                          className="w-full h-10 px-3 text-sm font-mono tabular-nums bg-slate-50 border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:border-teal-700 focus:bg-white"
+                        />
+                      </div>
+                    </div>
+
+                    {form.sellingType === 'piece' && (
+                      <div className="space-y-1.5">
+                        <label
+                          htmlFor="prod-package-desc"
+                          className="block text-xs font-medium text-slate-700"
+                        >
+                          {t.packageDescLabel}
+                        </label>
+                        <div className="flex flex-col sm:flex-row sm:items-center gap-2">
+                          <input
+                            id="prod-package-desc"
+                            type="text"
+                            value={form.packageDescription}
+                            onChange={(e) =>
+                              setForm((f) => ({
+                                ...f,
+                                packageDescription: e.target.value,
+                              }))
+                            }
+                            placeholder={t.packageDescPlaceholder}
+                            className="flex-1 h-9 px-3 text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:border-teal-700 focus:bg-white"
+                          />
+                          <div className="flex flex-wrap items-center gap-1">
+                            {PACKAGE_DESC_PRESETS.map((desc) => (
+                              <button
+                                key={desc}
+                                type="button"
+                                onClick={() =>
+                                  setForm((f) => ({ ...f, packageDescription: desc }))
+                                }
+                                className="px-2 py-1 text-[11px] bg-slate-100 hover:bg-slate-200 text-slate-700 rounded cursor-pointer"
+                              >
+                                {desc}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 {/* Real-time Profit Amount & Margin % */}
                 <div className="flex items-center justify-between gap-4 px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-lg text-xs">
@@ -1511,7 +1918,10 @@ export function InventoryView({
                 <select
                   required
                   value={selectedAdjustProduct?.id ?? ''}
-                  onChange={(e) => setAdjustProductId(e.target.value)}
+                  onChange={(e) => {
+                    setAdjustProductId(e.target.value);
+                    setAdjustUnit('base');
+                  }}
                   className="w-full h-10 px-3 text-sm bg-slate-50 border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:border-teal-700 focus:bg-white"
                 >
                   {products.map((p) => (
@@ -1584,6 +1994,33 @@ export function InventoryView({
                     onChange={(e) => setAdjustQty(e.target.value)}
                     className="flex-1 h-10 px-3 text-sm font-mono tabular-nums bg-slate-50 border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:border-teal-700 focus:bg-white"
                   />
+
+                  {selectedAdjustProduct &&
+                    (selectedAdjustProduct.sellingUnit === 'kg' ||
+                      selectedAdjustProduct.sellingUnit === 'g') && (
+                      <select
+                        aria-label={t.sellingUnitLabel}
+                        value={adjustUnit}
+                        onChange={(e) => setAdjustUnit(e.target.value)}
+                        className="h-10 px-2 text-xs font-medium bg-slate-50 border border-slate-200 rounded-lg text-slate-800"
+                      >
+                        <option value="base">
+                          {getUnitLabel(selectedAdjustProduct.sellingUnit, lang)}
+                        </option>
+                        {selectedAdjustProduct.sellingUnit === 'kg' && (
+                          <option value="g">{getUnitLabel('g', lang)}</option>
+                        )}
+                        {selectedAdjustProduct.sellingUnit === 'g' && (
+                          <option value="kg">{getUnitLabel('kg', lang)}</option>
+                        )}
+                        {(selectedAdjustProduct.packageSizeKg ?? 0) > 0 && (
+                          <option value="piece_pkg">
+                            {t.pieceModeShort} (
+                            {formatQuantity(selectedAdjustProduct.packageSizeKg ?? 0)} kg)
+                          </option>
+                        )}
+                      </select>
+                    )}
                 </div>
               </div>
 

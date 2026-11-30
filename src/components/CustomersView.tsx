@@ -727,15 +727,21 @@ export function CustomersView({
                         </div>
 
                         <div className="divide-y divide-slate-100 px-4">
-                          {ord.items.map((item) => (
+                          {ord.items.map((item, idx) => (
                             <div
-                              key={`${ord.id}-${item.productId}`}
+                              key={`${ord.id}-${item.productId}-${idx}`}
                               className="py-2 flex items-center justify-between gap-3 text-xs"
                             >
                               <div className="text-slate-800 font-medium">
                                 {lang === 'ur' ? item.nameUr : item.nameEn}
                                 <span className="text-slate-400 font-mono ms-1.5">
-                                  ({item.quantity} × {formatCurrency(item.unitPrice, lang)})
+                                  ({item.enteredQuantity ?? item.quantity}{' '}
+                                  {item.enteredUnit || item.sellingUnit || ''} ×{' '}
+                                  {formatCurrency(
+                                    item.enteredUnitPrice ?? item.unitPrice,
+                                    lang
+                                  )}
+                                  )
                                 </span>
                               </div>
                               <div className="font-mono font-semibold text-slate-900 tabular-nums">

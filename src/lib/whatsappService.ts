@@ -6,7 +6,7 @@ import type {
   WhatsAppMessageLog,
   WhatsAppMessageType,
 } from '../types';
-import { formatQuantityWithUnit } from './unitUtils';
+import { formatLineItemDisplayQuantity } from './unitUtils';
 import { getAuthenticatedRequestHeaders } from './supabaseClient';
 import { generateUuid } from './idUtils';
 import { resolveApiUrl } from './apiOrigin';
@@ -46,8 +46,9 @@ export function formatWhatsAppReceiptMessage(params: {
 
   const itemsList = order.items
     .map((item) => {
-      const qtyUnit = formatQuantityWithUnit(item.quantity, item.sellingUnit || 'piece', 'en');
-      return `• ${item.nameEn} (${qtyUnit} × Rs. ${Math.round(item.unitPrice)}) = Rs. ${Math.round(item.lineTotal)}`;
+      const qtyUnit = formatLineItemDisplayQuantity(item, 'en');
+      const displayRate = item.enteredUnitPrice ?? item.unitPrice;
+      return `• ${item.nameEn} (${qtyUnit} × Rs. ${Math.round(displayRate)}) = Rs. ${Math.round(item.lineTotal)}`;
     })
     .join('\n');
 

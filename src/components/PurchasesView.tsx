@@ -15,6 +15,7 @@ import { formatCurrency, formatDateTime, type TranslationStrings } from '../i18n
 import {
   formatQuantity,
   formatQuantityWithUnit,
+  getPackageSizeInBaseUnit,
   getUnitLabel,
   normalizeSellingUnit,
   roundCurrency,
@@ -36,6 +37,9 @@ export interface DraftPurchaseLine {
   sellingUnit: SellingUnit;
   quantity: number;
   unitCost: number;
+  packageSizeKg?: number;
+  packageDescription?: string;
+  entryMode?: 'base' | 'package';
   batchNumber?: string;
   expiryDate?: string;
 }
@@ -145,6 +149,11 @@ export function PurchasesView({
             : l
         );
       }
+      const pkgKg =
+        (prod.sellingUnit === 'kg' || prod.sellingUnit === 'g') &&
+        (prod.packageSizeKg ?? 0) > 0
+          ? getPackageSizeInBaseUnit(prod)
+          : undefined;
       return [
         ...prev,
         {
@@ -152,8 +161,11 @@ export function PurchasesView({
           productName: lang === 'ur' ? prod.nameUr : prod.nameEn,
           sku: prod.sku,
           sellingUnit: normalizeSellingUnit(prod.sellingUnit),
-          quantity: 10,
+          quantity: pkgKg ? pkgKg : 10,
           unitCost: prod.cost,
+          packageSizeKg: pkgKg,
+          packageDescription: prod.packageDescription,
+          entryMode: 'base',
           batchNumber: prod.batchNumber,
           expiryDate: prod.expiryDate,
         },
@@ -171,18 +183,38 @@ export function PurchasesView({
     );
   };
 
+  const handleToggleLineEntryMode = (productId: string, nextMode: 'base' | 'package') => {
+    setDraftLines((prev) =>
+      prev.map((l) => (l.productId === productId ? { ...l, entryMode: nextMode } : l))
+    );
+  };
+
   const handleUpdateLineQty = (productId: string, qty: number) => {
     const parsed = roundQuantity(qty);
     const cleanQty = Number.isFinite(parsed) && parsed > 0 ? parsed : 0.001;
     setDraftLines((prev) =>
-      prev.map((l) => (l.productId === productId ? { ...l, quantity: cleanQty } : l))
+      prev.map((l) => {
+        if (l.productId !== productId) return l;
+        const baseQty =
+          l.entryMode === 'package' && (l.packageSizeKg ?? 0) > 0
+            ? roundQuantity(cleanQty * l.packageSizeKg!)
+            : cleanQty;
+        return { ...l, quantity: baseQty };
+      })
     );
   };
 
   const handleUpdateLineCost = (productId: string, cost: number) => {
     const cleanCost = Math.max(0, cost || 0);
     setDraftLines((prev) =>
-      prev.map((l) => (l.productId === productId ? { ...l, unitCost: cleanCost } : l))
+      prev.map((l) => {
+        if (l.productId !== productId) return l;
+        const baseUnitCost =
+          l.entryMode === 'package' && (l.packageSizeKg ?? 0) > 0
+            ? roundCurrency(cleanCost / l.packageSizeKg!)
+            : cleanCost;
+        return { ...l, unitCost: baseUnitCost };
+      })
     );
   };
 
@@ -421,7 +453,36 @@ export function PurchasesView({
                           </div>
                           <div className="text-[11px] font-mono text-slate-400">
                             {line.sku}
+                            {line.packageDescription ? ` · ${line.packageDescription}` : ''}
                           </div>
+                          {(line.packageSizeKg ?? 0) > 0 && (
+                            <div className="inline-flex items-center gap-1 mt-1 p-0.5 bg-slate-100 rounded text-[10px]">
+                              <button
+                                type="button"
+                                onClick={() => handleToggleLineEntryMode(line.productId, 'base')}
+                                className={`px-1.5 py-0.5 rounded font-semibold cursor-pointer ${
+                                  line.entryMode !== 'package'
+                                    ? 'bg-white text-slate-900 shadow-xs'
+                                    : 'text-slate-600'
+                                }`}
+                              >
+                                {getUnitLabel(line.sellingUnit, lang)}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  handleToggleLineEntryMode(line.productId, 'package')
+                                }
+                                className={`px-1.5 py-0.5 rounded font-semibold cursor-pointer ${
+                                  line.entryMode === 'package'
+                                    ? 'bg-teal-700 text-white'
+                                    : 'text-slate-600'
+                                }`}
+                              >
+                                {t.pieceModeShort} ({formatQuantity(line.packageSizeKg!)} kg)
+                              </button>
+                            </div>
+                          )}
                           <div className="flex flex-wrap gap-1.5 mt-1">
                             <input
                               type="text"
@@ -456,7 +517,11 @@ export function PurchasesView({
                               type="number"
                               min="0.001"
                               step="any"
-                              value={line.quantity}
+                              value={
+                                line.entryMode === 'package' && (line.packageSizeKg ?? 0) > 0
+                                  ? roundQuantity(line.quantity / line.packageSizeKg!)
+                                  : line.quantity
+                              }
                               onChange={(e) =>
                                 handleUpdateLineQty(
                                   line.productId,
@@ -466,16 +531,27 @@ export function PurchasesView({
                               className="w-20 h-9 px-2 text-end font-mono text-xs bg-slate-50 border border-slate-200 rounded-md focus:outline-none focus:border-teal-700 focus:bg-white"
                             />
                             <span className="text-[11px] font-medium text-slate-500 shrink-0">
-                              {getUnitLabel(line.sellingUnit, lang)}
+                              {line.entryMode === 'package'
+                                ? t.pieceModeShort
+                                : getUnitLabel(line.sellingUnit, lang)}
                             </span>
                           </div>
+                          {line.entryMode === 'package' && (line.packageSizeKg ?? 0) > 0 && (
+                            <div className="text-[10px] font-mono text-teal-800 mt-0.5">
+                              = {formatQuantityWithUnit(line.quantity, line.sellingUnit, lang)}
+                            </div>
+                          )}
                         </td>
                         <td className="py-2.5 px-3 text-end">
                           <input
                             type="number"
                             min="0"
                             step="any"
-                            value={line.unitCost}
+                            value={
+                              line.entryMode === 'package' && (line.packageSizeKg ?? 0) > 0
+                                ? roundCurrency(line.unitCost * line.packageSizeKg!)
+                                : line.unitCost
+                            }
                             onChange={(e) =>
                               handleUpdateLineCost(
                                 line.productId,

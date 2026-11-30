@@ -6,7 +6,7 @@ import {
   getPaymentLabel,
   type TranslationStrings,
 } from '../i18n';
-import { formatQuantityWithUnit } from '../lib/unitUtils';
+import { formatLineItemDisplayQuantity } from '../lib/unitUtils';
 import type { Language, OrderRecord, StoreSettings } from '../types';
 
 interface ReceiptModalProps {
@@ -110,8 +110,9 @@ export function ReceiptModal({
         const name = lang === 'ur' ? item.nameUr : item.nameEn;
         const isRet = Boolean(item.isReturn) || item.quantity < 0;
         const prefix = isRet ? `[${t.posReturnBadge}] ` : '';
-        const qtyStr = formatQuantityWithUnit(item.quantity, item.sellingUnit, lang);
-        return `${prefix}${name}\n  ${qtyStr} x Rs. ${item.unitPrice} = ${formatCurrency(item.lineTotal, lang)}`;
+        const qtyStr = formatLineItemDisplayQuantity(item, lang);
+        const rate = item.enteredUnitPrice ?? item.unitPrice;
+        return `${prefix}${name}\n  ${qtyStr} x Rs. ${rate} = ${formatCurrency(item.lineTotal, lang)}`;
       }),
       '----------------------------------------',
       `${t.subtotalLabel}: Rs. ${order.subtotal}`,
@@ -283,9 +284,11 @@ export function ReceiptModal({
                           isRet ? 'text-red-700 font-semibold' : ''
                         }`}
                       >
-                        {formatQuantityWithUnit(item.quantity, item.sellingUnit, lang)}
+                        {formatLineItemDisplayQuantity(item, lang)}
                       </td>
-                      <td className="py-2 text-end tabular-nums">{item.unitPrice}</td>
+                      <td className="py-2 text-end tabular-nums">
+                        {item.enteredUnitPrice ?? item.unitPrice}
+                      </td>
                       <td
                         className={`py-2 text-end font-semibold tabular-nums ${
                           isRet ? 'text-red-700' : ''

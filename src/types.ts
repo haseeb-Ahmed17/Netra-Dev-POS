@@ -1,7 +1,7 @@
-import type { SellingUnit } from './lib/unitUtils';
+import type { SellingMode, SellingType, SellingUnit } from './lib/unitUtils';
 
 export type Language = 'en' | 'ur';
-export type { SellingUnit };
+export type { SellingMode, SellingType, SellingUnit };
 
 export type NavTab =
   | 'pos'
@@ -68,6 +68,11 @@ export interface Product {
   cost: number;
   taxRate: number;
   sellingUnit: SellingUnit;
+  sellingType?: SellingType;
+  piecePrice?: number;
+  weightPrice?: number;
+  packageSizeKg?: number;
+  packageDescription?: string;
   stock: number;
   minStock?: number;
   reorderLevel?: number;
@@ -80,7 +85,9 @@ export interface Product {
 
 export interface CartItem {
   productId: string;
-  quantity: number;
+  quantity: number; // Always in product's base sellingUnit for stock math
+  sellingMode?: SellingMode;
+  enteredQuantity?: number;
   enteredUnit?: SellingUnit;
   itemDiscountPercent?: number;
   itemDiscountFixed?: number;
@@ -125,8 +132,12 @@ export interface OrderLineItem {
   unitCost: number;
   taxRate: number;
   sellingUnit?: SellingUnit;
+  sellingMode?: SellingMode;
   enteredUnit?: SellingUnit;
   enteredQuantity?: number;
+  enteredUnitPrice?: number;
+  packageSizeKg?: number;
+  packageDescription?: string;
   itemDiscountAmount?: number;
   quantity: number; // Always in product's base sellingUnit for stock math
   lineTotal: number;

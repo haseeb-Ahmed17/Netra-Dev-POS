@@ -129,8 +129,22 @@ import {
   supabase,
 } from './lib/supabaseClient';
 import {
+  addProductToDualCart,
+  buildOrderLineItemsFromCart,
+  computeReturnAllocationForOrder,
+  removeDualCartItem,
+  setDualCartItemDiscount,
+  setDualCartQuantity,
+  switchDualCartItemMode,
+  toggleDualCartItemReturn,
+  updateDualCartQuantity,
+} from './lib/dualUnitCart';
+import {
+  formatLineItemDisplayQuantity,
   formatQuantityWithUnit,
+  isValidSellingType,
   normalizeSellingUnit,
+  resolveSellingType,
   roundCurrency,
   roundQuantity,
 } from './lib/unitUtils';
@@ -167,6 +181,7 @@ import type {
   PurchaseReturnRecord,
   ReminderSchedule,
   SaasAuditLogEntry,
+  SellingMode,
   SellingUnit,
   ShopSubscriptionStatus,
   ShopkeeperUser,
@@ -964,60 +979,24 @@ export default function App() {
     return true;
   };
 
-  const handleAddToCart = (productId: string) => {
+  const handleAddToCart = (productId: string, sellingMode?: SellingMode) => {
     const product = products.find((p) => p.id === productId);
     if (!product) return;
 
-    setCart((prev) => {
-      const usedPositiveQty = roundQuantity(
-        prev
-          .filter((i) => i.productId === productId && !i.isReturn)
-          .reduce((s, i) => s + i.quantity, 0)
-      );
-      const remaining = roundQuantity(product.stock - usedPositiveQty);
-      if (remaining <= 0) return prev;
-
-      const increment = remaining < 1 ? remaining : 1;
-      const existing = prev.find(
-        (item) => item.productId === productId && !item.isReturn
-      );
-      if (existing) {
-        return prev.map((item) =>
-          item.productId === productId && !item.isReturn
-            ? {
-                ...item,
-                quantity: roundQuantity(
-                  Math.min(product.stock, item.quantity + increment)
-                ),
-              }
-            : item
-        );
-      }
-      return [...prev, { productId, quantity: increment, isReturn: false }];
-    });
+    setCart((prev) => addProductToDualCart(prev, product, { sellingMode }));
   };
 
   const handleUpdateQuantity = (
     productId: string,
     delta: number,
-    isReturn = false
+    isReturn = false,
+    sellingMode?: SellingMode
   ) => {
     const product = products.find((p) => p.id === productId);
-    const maxStock = product?.stock ?? 0;
+    if (!product) return;
 
     setCart((prev) =>
-      prev
-        .map((item) => {
-          if (item.productId !== productId || Boolean(item.isReturn) !== isReturn) {
-            return item;
-          }
-          const rawNext = roundQuantity(item.quantity + delta);
-          const nextQty = isReturn
-            ? rawNext
-            : roundQuantity(Math.min(maxStock, rawNext));
-          return { ...item, quantity: nextQty };
-        })
-        .filter((item) => item.quantity > 0)
+      updateDualCartQuantity(prev, product, delta, isReturn, sellingMode)
     );
   };
 
@@ -1025,122 +1004,73 @@ export default function App() {
     productId: string,
     quantity: number,
     isReturn = false,
-    enteredUnit?: SellingUnit
+    enteredUnit?: SellingUnit,
+    sellingMode?: SellingMode
   ) => {
     const product = products.find((p) => p.id === productId);
-    const maxStock = product?.stock ?? 0;
-    const rounded = roundQuantity(quantity);
+    if (!product) return;
 
-    setCart((prev) => {
-      if (!Number.isFinite(rounded) || rounded <= 0) {
-        return prev.filter(
-          (item) =>
-            !(item.productId === productId && Boolean(item.isReturn) === isReturn)
-        );
-      }
-      const nextQty = isReturn ? rounded : roundQuantity(Math.min(maxStock, rounded));
-      return prev
-        .map((item) =>
-          item.productId === productId && Boolean(item.isReturn) === isReturn
-            ? {
-                ...item,
-                quantity: nextQty,
-                enteredUnit: enteredUnit ?? item.enteredUnit,
-              }
-            : item
-        )
-        .filter((item) => item.quantity > 0);
-    });
+    setCart((prev) =>
+      setDualCartQuantity(
+        prev,
+        product,
+        quantity,
+        isReturn,
+        enteredUnit,
+        sellingMode
+      )
+    );
   };
 
   const handleSetCartItemDiscount = (
     productId: string,
     isReturn: boolean,
-    discountPercent: number
+    discountPercent: number,
+    sellingMode?: SellingMode
   ) => {
-    const clamped = Math.max(0, Math.min(100, Number(discountPercent) || 0));
     setCart((prev) =>
-      prev.map((item) =>
-        item.productId === productId && Boolean(item.isReturn) === isReturn
-          ? { ...item, itemDiscountPercent: clamped }
-          : item
+      setDualCartItemDiscount(
+        prev,
+        productId,
+        isReturn,
+        discountPercent,
+        sellingMode
       )
+    );
+  };
+
+  const handleSwitchCartItemMode = (
+    productId: string,
+    isReturn: boolean,
+    currentMode: SellingMode,
+    nextMode: SellingMode
+  ) => {
+    const product = products.find((p) => p.id === productId);
+    if (!product) return;
+    setCart((prev) =>
+      switchDualCartItemMode(prev, product, isReturn, currentMode, nextMode)
     );
   };
 
   const handleToggleCartItemReturn = (
     productId: string,
-    currentIsReturn: boolean
+    currentIsReturn: boolean,
+    sellingMode?: SellingMode
   ) => {
     const product = products.find((p) => p.id === productId);
-    const maxStock = product?.stock ?? 0;
+    if (!product) return;
 
-    setCart((prev) => {
-      const target = prev.find(
-        (item) =>
-          item.productId === productId && Boolean(item.isReturn) === currentIsReturn
-      );
-      if (!target) return prev;
-
-      const nextIsReturn = !currentIsReturn;
-      const existingOpposite = prev.find(
-        (item) =>
-          item.productId === productId && Boolean(item.isReturn) === nextIsReturn
-      );
-
-      if (existingOpposite) {
-        return prev
-          .filter(
-            (item) =>
-              !(
-                item.productId === productId &&
-                Boolean(item.isReturn) === currentIsReturn
-              )
-          )
-          .map((item) => {
-            if (
-              item.productId === productId &&
-              Boolean(item.isReturn) === nextIsReturn
-            ) {
-              const merged = item.quantity + target.quantity;
-              return {
-                ...item,
-                quantity: nextIsReturn ? merged : Math.min(maxStock, merged),
-              };
-            }
-            return item;
-          })
-          .filter((item) => item.quantity > 0);
-      }
-
-      return prev
-        .map((item) => {
-          if (
-            item.productId === productId &&
-            Boolean(item.isReturn) === currentIsReturn
-          ) {
-            const clampedQty = nextIsReturn
-              ? item.quantity
-              : Math.min(maxStock, item.quantity);
-            return {
-              ...item,
-              isReturn: nextIsReturn,
-              quantity: clampedQty,
-            };
-          }
-          return item;
-        })
-        .filter((item) => item.quantity > 0);
-    });
+    setCart((prev) =>
+      toggleDualCartItemReturn(prev, product, currentIsReturn, sellingMode)
+    );
   };
 
-  const handleRemoveFromCart = (productId: string, isReturn = false) => {
-    setCart((prev) =>
-      prev.filter(
-        (item) =>
-          !(item.productId === productId && Boolean(item.isReturn) === isReturn)
-      )
-    );
+  const handleRemoveFromCart = (
+    productId: string,
+    isReturn = false,
+    sellingMode?: SellingMode
+  ) => {
+    setCart((prev) => removeDualCartItem(prev, productId, isReturn, sellingMode));
   };
 
   const handleClearCart = () => {
@@ -1360,45 +1290,14 @@ export default function App() {
       }
     }
 
-    const lineItems: OrderLineItem[] = [];
-    for (const cartItem of cart) {
-      const product = products.find((p) => p.id === cartItem.productId);
-      const isRet = Boolean(cartItem.isReturn);
-      const qty = roundQuantity(cartItem.quantity);
-      if (!product || qty <= 0 || (!isRet && product.stock + 0.0001 < qty)) continue;
-
-      const signedQty = isRet ? -qty : qty;
-      const itemDiscPct = Math.max(0, Math.min(100, cartItem.itemDiscountPercent || 0));
-      const grossLine = roundCurrency(product.price * qty);
-      const itemDiscAmt = roundCurrency(grossLine * (itemDiscPct / 100));
-      const netLine = roundCurrency(grossLine - itemDiscAmt);
-      const signedLineTotal = isRet ? -netLine : netLine;
-      const itemTaxRate =
-        overrideTaxRate !== undefined
-          ? overrideTaxRate
-          : (product.taxRate ?? 0) > 0
-          ? product.taxRate
-          : storeSettings.defaultTaxRate ?? 0;
-
-      lineItems.push({
-        productId: product.id,
-        sku: product.sku,
-        nameEn: product.nameEn,
-        nameUr: product.nameUr,
-        category: product.category,
-        sellingUnit: normalizeSellingUnit(product.sellingUnit),
-        enteredUnit: cartItem.enteredUnit
-          ? normalizeSellingUnit(cartItem.enteredUnit)
-          : undefined,
-        itemDiscountAmount: itemDiscAmt > 0 ? itemDiscAmt : undefined,
-        unitPrice: product.price,
-        unitCost: product.cost,
-        taxRate: itemTaxRate,
-        quantity: signedQty,
-        lineTotal: signedLineTotal,
-        isReturn: isRet,
-      });
-    }
+    const lineItems: OrderLineItem[] = buildOrderLineItemsFromCart(
+      cart,
+      products,
+      {
+        overrideTaxRate,
+        defaultTaxRate: storeSettings.defaultTaxRate ?? 0,
+      }
+    );
 
     if (lineItems.length === 0) return null;
 
@@ -1678,7 +1577,7 @@ export default function App() {
       const delta = li.isReturn ? Math.abs(li.quantity) : -li.quantity;
       netDeltaByProduct.set(
         li.productId,
-        (netDeltaByProduct.get(li.productId) ?? 0) + delta
+        roundQuantity((netDeltaByProduct.get(li.productId) ?? 0) + delta)
       );
     }
 
@@ -1796,7 +1695,7 @@ export default function App() {
         lang,
         items: lineItems.map((li) => ({
           name: lang === 'ur' ? li.nameUr : li.nameEn,
-          qtyLabel: formatQuantityWithUnit(li.quantity, li.sellingUnit || 'piece', lang),
+          qtyLabel: formatLineItemDisplayQuantity(li, lang),
           lineTotal: li.lineTotal,
         })),
         subtotal,
@@ -1843,55 +1742,14 @@ export default function App() {
     const targetOrder = orders.find((o) => o.id === orderId);
     if (!targetOrder) return;
 
-    const reqQtyMap = new Map<string, number>();
-    for (const entry of items) {
-      if (entry.quantity > 0) {
-        reqQtyMap.set(
-          entry.productId,
-          (reqQtyMap.get(entry.productId) ?? 0) + entry.quantity
-        );
-      }
-    }
-    if (reqQtyMap.size === 0) return;
-
-    const appliedQtyMap = new Map<string, number>();
-    let totalRemainingBefore = 0;
-    let totalReturnedNow = 0;
-    let returnedSubtotal = 0;
-    let returnedTax = 0;
-    const discountFactor = 1 - targetOrder.discountPercent / 100;
-
-    const updatedItems = targetOrder.items.map((item) => {
-      const remaining = Math.max(
-        0,
-        roundQuantity(item.quantity - (item.returnedQty ?? 0))
-      );
-      totalRemainingBefore = roundQuantity(totalRemainingBefore + remaining);
-
-      const requested = roundQuantity(reqQtyMap.get(item.productId) ?? 0);
-      const qtyToApply = Math.min(remaining, Math.max(0, requested));
-      if (qtyToApply <= 0) return item;
-
-      appliedQtyMap.set(item.productId, qtyToApply);
-      totalReturnedNow = roundQuantity(totalReturnedNow + qtyToApply);
-
-      const lineSub = roundCurrency(item.unitPrice * qtyToApply);
-      returnedSubtotal = roundCurrency(returnedSubtotal + lineSub);
-      returnedTax += lineSub * discountFactor * ((item.taxRate ?? 0) / 100);
-
-      return {
-        ...item,
-        returnedQty: roundQuantity((item.returnedQty ?? 0) + qtyToApply),
-        refundedQty:
-          mode === 'refund'
-            ? roundQuantity((item.refundedQty ?? 0) + qtyToApply)
-            : item.refundedQty ?? 0,
-        exchangedQty:
-          mode === 'exchange'
-            ? roundQuantity((item.exchangedQty ?? 0) + qtyToApply)
-            : item.exchangedQty ?? 0,
-      };
-    });
+    const {
+      updatedItems,
+      restockByProduct: appliedQtyMap,
+      totalRemainingBefore,
+      totalReturnedNow,
+      returnedSubtotal,
+      returnedTax,
+    } = computeReturnAllocationForOrder(targetOrder, mode, items);
 
     if (totalReturnedNow === 0) return;
 
@@ -1960,9 +1818,11 @@ export default function App() {
     };
 
     const restockedProducts: Product[] = [];
+    const restockDeltas: { productId: string; delta: number }[] = [];
     const updatedProducts = products.map((prod) => {
       const addBackQty = appliedQtyMap.get(prod.id) ?? 0;
       if (addBackQty <= 0) return prod;
+      restockDeltas.push({ productId: prod.id, delta: addBackQty });
       const nextProd = {
         ...prod,
         stock: roundQuantity(prod.stock + addBackQty),
@@ -2015,11 +1875,14 @@ export default function App() {
       }
     );
 
-    updateOrderReturnRecord(user.id, updatedOrder, restockedProducts).then(
-      (syncErr) => {
-        if (syncErr) setCloudSyncError(syncErr);
-      }
-    );
+    updateOrderReturnRecord(
+      user.id,
+      updatedOrder,
+      restockedProducts,
+      restockDeltas
+    ).then((syncErr) => {
+      if (syncErr) setCloudSyncError(syncErr);
+    });
   };
 
   const handleCancelOrder = (orderId: string, reason: string) => {
@@ -2107,11 +1970,18 @@ export default function App() {
       }
     );
 
-    updateOrderReturnRecord(user.id, cancelledOrder, restockedProducts).then(
-      (syncErr) => {
-        if (syncErr) setCloudSyncError(syncErr);
-      }
+    const cancelRestockDeltas = Array.from(restockMap.entries()).map(
+      ([productId, delta]) => ({ productId, delta })
     );
+
+    updateOrderReturnRecord(
+      user.id,
+      cancelledOrder,
+      restockedProducts,
+      cancelRestockDeltas
+    ).then((syncErr) => {
+      if (syncErr) setCloudSyncError(syncErr);
+    });
   };
 
   // Stock Management Handlers
@@ -2137,9 +2007,31 @@ export default function App() {
 
   const handleAddProduct = (newProd: Omit<Product, 'id'>) => {
     if (!user || !guardAction('inventory.write')) return;
+    const normalizedUnit = normalizeSellingUnit(newProd.sellingUnit);
+    const sellingType = isValidSellingType(newProd.sellingType)
+      ? newProd.sellingType
+      : resolveSellingType({ ...newProd, sellingUnit: normalizedUnit });
     const created: Product = {
       ...newProd,
-      sellingUnit: normalizeSellingUnit(newProd.sellingUnit),
+      sellingUnit: normalizedUnit,
+      sellingType,
+      piecePrice:
+        newProd.piecePrice !== undefined
+          ? roundCurrency(Math.max(0, newProd.piecePrice))
+          : sellingType === 'piece' || sellingType === 'both'
+          ? roundCurrency(Math.max(0, newProd.price))
+          : undefined,
+      weightPrice:
+        newProd.weightPrice !== undefined
+          ? roundCurrency(Math.max(0, newProd.weightPrice))
+          : sellingType === 'weight' || sellingType === 'both'
+          ? roundCurrency(Math.max(0, newProd.price))
+          : undefined,
+      packageSizeKg:
+        newProd.packageSizeKg !== undefined && newProd.packageSizeKg > 0
+          ? roundQuantity(newProd.packageSizeKg)
+          : undefined,
+      packageDescription: newProd.packageDescription?.trim() || undefined,
       stock: Math.max(0, roundQuantity(newProd.stock)),
       branchId: newProd.branchId ?? activeBranch?.id,
       id: `${user.id.slice(0, 8)}-prod-${Date.now()}`,
@@ -2153,9 +2045,27 @@ export default function App() {
   const handleUpdateProduct = (updated: Product) => {
     if (!user || !guardAction('inventory.write')) return;
     const prevProd = products.find((p) => p.id === updated.id);
+    const normalizedUnit = normalizeSellingUnit(updated.sellingUnit);
+    const sellingType = isValidSellingType(updated.sellingType)
+      ? updated.sellingType
+      : resolveSellingType({ ...updated, sellingUnit: normalizedUnit });
     const normalized: Product = {
       ...updated,
-      sellingUnit: normalizeSellingUnit(updated.sellingUnit),
+      sellingUnit: normalizedUnit,
+      sellingType,
+      piecePrice:
+        updated.piecePrice !== undefined
+          ? roundCurrency(Math.max(0, updated.piecePrice))
+          : undefined,
+      weightPrice:
+        updated.weightPrice !== undefined
+          ? roundCurrency(Math.max(0, updated.weightPrice))
+          : undefined,
+      packageSizeKg:
+        updated.packageSizeKg !== undefined && updated.packageSizeKg > 0
+          ? roundQuantity(updated.packageSizeKg)
+          : undefined,
+      packageDescription: updated.packageDescription?.trim() || undefined,
       stock: Math.max(0, roundQuantity(updated.stock)),
     };
     if (prevProd && prevProd.price !== normalized.price) {
@@ -2198,6 +2108,7 @@ export default function App() {
 
     const toUpsert: Product[] = drafts.map((d, idx) => {
       const existing = existingBySku.get(d.sku.trim().toLowerCase());
+      const unit = normalizeSellingUnit(d.sellingUnit);
       return {
         id: existing?.id ?? `${prefix}-imp-${nowTs}-${idx}`,
         sku: d.sku,
@@ -2208,7 +2119,12 @@ export default function App() {
         category: d.category,
         brand: d.brand,
         variant: d.variant,
-        sellingUnit: normalizeSellingUnit(d.sellingUnit),
+        sellingUnit: unit,
+        sellingType: d.sellingType ?? existing?.sellingType,
+        piecePrice: d.piecePrice ?? existing?.piecePrice,
+        weightPrice: d.weightPrice ?? existing?.weightPrice,
+        packageSizeKg: d.packageSizeKg ?? existing?.packageSizeKg,
+        packageDescription: d.packageDescription ?? existing?.packageDescription,
         cost: d.cost,
         price: d.price,
         wholesalePrice: d.wholesalePrice,
@@ -4152,6 +4068,7 @@ export default function App() {
                 onUpdateQuantity={handleUpdateQuantity}
                 onSetQuantity={handleSetCartQuantity}
                 onSetCartItemDiscount={handleSetCartItemDiscount}
+                onSwitchSellingMode={handleSwitchCartItemMode}
                 onToggleReturn={handleToggleCartItemReturn}
                 onRemoveFromCart={handleRemoveFromCart}
                 onClearCart={handleClearCart}
