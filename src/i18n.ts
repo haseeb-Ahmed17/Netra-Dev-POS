@@ -806,41 +806,17 @@ export interface TranslationStrings {
   omnichannelNoOrders: string;
   omnichannelAnalyticsTitle: string;
 
-  // Account Security: Email 2FA, App PIN & Forgot PIN Recovery
-  sec2faOtpTitle: string;
-  sec2faOtpSubtitle: string;
-  secOtpCodeLabel: string;
-  secVerifyOtpBtn: string;
-  secResendOtpBtn: string;
-  secResendCooldownLabel: string;
-  secBackToSignInBtn: string;
-  secAttemptsRemainingLabel: string;
+  // Account Security: Optional App Lock PIN
   secAppPinLockTitle: string;
   secAppPinLockSubtitle: string;
   secAppPinInputLabel: string;
   secUnlockAppBtn: string;
   secLockAppBtn: string;
-  secForgotPinBtn: string;
-  secRecoveryTitle: string;
-  secRecoverySubtitle: string;
-  secRecoveryOfflineError: string;
-  secRecoverySendCodeBtn: string;
-  secRecoveryVerifyCodeBtn: string;
-  secRecoveryNewPinTitle: string;
-  secRecoveryNewPinLabel: string;
-  secRecoveryConfirmPinLabel: string;
-  secRecoverySavePinBtn: string;
-  secRecoverySuccessMsg: string;
-  secBackToPinLockBtn: string;
+  secNewAppPinLabel: string;
+  secConfirmAppPinLabel: string;
   secSettingsTitle: string;
   secSettingsSubtitle: string;
-  secEmail2faTitle: string;
-  secEmail2faDesc: string;
-  secEnable2faBtn: string;
-  secDisable2faBtn: string;
   secCurrentPasswordLabel: string;
-  secSendCodeBtn: string;
-  secConfirm2faChangeBtn: string;
   secAppPinSectionTitle: string;
   secAppPinSectionDesc: string;
   secEnableAppPinBtn: string;
@@ -851,7 +827,6 @@ export interface TranslationStrings {
   secStatusEnabled: string;
   secStatusDisabled: string;
   secLastVerifiedLabel: string;
-  secEmailProviderNotice: string;
   secOfflineUnavailableNote: string;
 }
 
@@ -1645,40 +1620,16 @@ export const TRANSLATIONS: Record<Language, TranslationStrings> = {
     omnichannelNoOrders: 'No omnichannel orders match your current filters.',
     omnichannelAnalyticsTitle: 'Omnichannel Order Channels',
 
-    sec2faOtpTitle: 'Two-Factor Verification',
-    sec2faOtpSubtitle: 'Enter the 6-digit verification code sent to',
-    secOtpCodeLabel: '6-Digit Verification Code',
-    secVerifyOtpBtn: 'Verify & Complete Sign In',
-    secResendOtpBtn: 'Resend Code',
-    secResendCooldownLabel: 'Resend available in',
-    secBackToSignInBtn: 'Back to Sign In',
-    secAttemptsRemainingLabel: 'Attempts remaining',
     secAppPinLockTitle: 'App PIN Required',
     secAppPinLockSubtitle: 'Enter your 4–6 digit App Lock PIN to access your POS workspace.',
     secAppPinInputLabel: 'App PIN (4–6 digits)',
     secUnlockAppBtn: 'Unlock Application',
     secLockAppBtn: 'Lock App',
-    secForgotPinBtn: 'Forgot PIN?',
-    secRecoveryTitle: 'Recover App PIN via Email',
-    secRecoverySubtitle: 'Verify a 6-digit code sent to your verified account email to set a new App PIN.',
-    secRecoveryOfflineError: 'PIN recovery requires an active internet connection. Connect to the internet and try again.',
-    secRecoverySendCodeBtn: 'Send Recovery Code',
-    secRecoveryVerifyCodeBtn: 'Verify Code',
-    secRecoveryNewPinTitle: 'Create New App PIN',
-    secRecoveryNewPinLabel: 'New App PIN (4–6 digits)',
-    secRecoveryConfirmPinLabel: 'Confirm New App PIN',
-    secRecoverySavePinBtn: 'Reset PIN & Unlock',
-    secRecoverySuccessMsg: 'Your App PIN has been reset and your previous PIN has been invalidated.',
-    secBackToPinLockBtn: 'Back to PIN Entry',
+    secNewAppPinLabel: 'New App PIN (4–6 digits)',
+    secConfirmAppPinLabel: 'Confirm New App PIN',
     secSettingsTitle: 'Account Security',
-    secSettingsSubtitle: 'Protect sign-in with Email Two-Factor Authentication and guard local app launch with an optional App PIN.',
-    secEmail2faTitle: 'Email Two-Factor Authentication (2FA)',
-    secEmail2faDesc: 'Require a time-limited 6-digit email verification code after entering your password.',
-    secEnable2faBtn: 'Enable Email 2FA',
-    secDisable2faBtn: 'Disable Email 2FA',
+    secSettingsSubtitle: 'Guard local app launch on this browser or desktop app with an optional 4–6 digit App PIN.',
     secCurrentPasswordLabel: 'Confirm Account Password',
-    secSendCodeBtn: 'Send Verification Code',
-    secConfirm2faChangeBtn: 'Verify Code & Confirm',
     secAppPinSectionTitle: 'Optional App Lock PIN',
     secAppPinSectionDesc: 'Prompt for a 4–6 digit personal PIN when opening the POS on this browser or desktop app, including offline.',
     secEnableAppPinBtn: 'Enable App PIN',
@@ -1689,8 +1640,7 @@ export const TRANSLATIONS: Record<Language, TranslationStrings> = {
     secStatusEnabled: 'Enabled',
     secStatusDisabled: 'Disabled',
     secLastVerifiedLabel: 'Last Security Verification',
-    secEmailProviderNotice: 'Email OTP delivery requires RESEND_API_KEY and AUTH_EMAIL_FROM (or AUTH_EMAIL_WEBHOOK_URL) on the server.',
-    secOfflineUnavailableNote: 'Changing 2FA or App PIN requires an active internet connection.',
+    secOfflineUnavailableNote: 'Changing App PIN settings requires an active internet connection.',
   },
   ur: {
     brandName: 'خاص ریٹیل',
@@ -2481,40 +2431,16 @@ export const TRANSLATIONS: Record<Language, TranslationStrings> = {
     omnichannelNoOrders: 'موجودہ فلٹرز کے مطابق کوئی آرڈر موجود نہیں ہے۔',
     omnichannelAnalyticsTitle: 'آرڈر چینلز کارکردگی',
 
-    sec2faOtpTitle: 'دو مرحلہ جاتی تصدیق (2FA)',
-    sec2faOtpSubtitle: 'اس ای میل پر بھیجا گیا 6 ہندسوں کا تصدیقی کوڈ درج کریں:',
-    secOtpCodeLabel: '6 ہندسوں کا تصدیقی کوڈ',
-    secVerifyOtpBtn: 'تصدیق کریں اور لاگ ان مکمل کریں',
-    secResendOtpBtn: 'کوڈ دوبارہ بھیجیں',
-    secResendCooldownLabel: 'دوبارہ بھیجنے کے لیے انتظار',
-    secBackToSignInBtn: 'لاگ ان پر واپس جائیں',
-    secAttemptsRemainingLabel: 'باقی کوششیں',
     secAppPinLockTitle: 'ایپ PIN درکار ہے',
     secAppPinLockSubtitle: 'POS تک رسائی کے لیے اپنا 4 سے 6 ہندسوں کا ایپ لاک PIN درج کریں۔',
     secAppPinInputLabel: 'ایپ PIN (4 تا 6 ہندسے)',
     secUnlockAppBtn: 'ایپ ان لاک کریں',
     secLockAppBtn: 'ایپ لاک کریں',
-    secForgotPinBtn: 'PIN بھول گئے؟',
-    secRecoveryTitle: 'ای میل کے ذریعے ایپ PIN بحال کریں',
-    secRecoverySubtitle: 'نیا ایپ PIN سیٹ کرنے کے لیے اپنے تصدیق شدہ ای میل پر بھیجا گیا 6 ہندسوں کا کوڈ درج کریں۔',
-    secRecoveryOfflineError: 'PIN بحال کرنے کے لیے انٹرنیٹ کنکشن ضروری ہے۔ براہ کرم انٹرنیٹ سے منسلک ہو کر دوبارہ کوشش کریں۔',
-    secRecoverySendCodeBtn: 'ریکوری کوڈ بھیجیں',
-    secRecoveryVerifyCodeBtn: 'کوڈ کی تصدیق کریں',
-    secRecoveryNewPinTitle: 'نیا ایپ PIN بنائیں',
-    secRecoveryNewPinLabel: 'نیا ایپ PIN (4 تا 6 ہندسے)',
-    secRecoveryConfirmPinLabel: 'نئے ایپ PIN کی تصدیق کریں',
-    secRecoverySavePinBtn: 'PIN ری سیٹ کریں اور ان لاک کریں',
-    secRecoverySuccessMsg: 'آپ کا ایپ PIN کامیابی سے ری سیٹ ہو گیا اور پرانا PIN منسوخ کر دیا گیا ہے۔',
-    secBackToPinLockBtn: 'PIN اسکرین پر واپس جائیں',
+    secNewAppPinLabel: 'نیا ایپ PIN (4 تا 6 ہندسے)',
+    secConfirmAppPinLabel: 'نئے ایپ PIN کی تصدیق کریں',
     secSettingsTitle: 'اکاؤنٹ سیکیورٹی',
-    secSettingsSubtitle: 'ای میل 2FA کے ذریعے لاگ ان محفوظ بنائیں اور ایپ کھولتے وقت اختیاری ایپ PIN لاک لگائیں۔',
-    secEmail2faTitle: 'ای میل دو مرحلہ جاتی تصدیق (2FA)',
-    secEmail2faDesc: 'پاس ورڈ درج کرنے کے بعد ای میل پر 6 ہندسوں کے عارضی کوڈ کی تصدیق لازمی بنائیں۔',
-    secEnable2faBtn: 'ای میل 2FA فعال کریں',
-    secDisable2faBtn: 'ای میل 2FA بند کریں',
+    secSettingsSubtitle: 'اس براؤزر یا ڈیسک ٹاپ ایپ کو کھولتے وقت اختیاری 4 تا 6 ہندسوں کا ایپ PIN لاک لگائیں۔',
     secCurrentPasswordLabel: 'اکاؤنٹ پاس ورڈ کی تصدیق کریں',
-    secSendCodeBtn: 'تصدیقی کوڈ بھیجیں',
-    secConfirm2faChangeBtn: 'کوڈ تصدیق کر کے محفوظ کریں',
     secAppPinSectionTitle: 'اختیاری ایپ لاک PIN',
     secAppPinSectionDesc: 'اس براؤزر یا ڈیسک ٹاپ ایپ کو کھولتے وقت (آف لائن سمیت) 4 تا 6 ہندسوں کا ذاتی PIN طلب کریں۔',
     secEnableAppPinBtn: 'ایپ PIN فعال کریں',
@@ -2525,8 +2451,7 @@ export const TRANSLATIONS: Record<Language, TranslationStrings> = {
     secStatusEnabled: 'فعال',
     secStatusDisabled: 'غیر فعال',
     secLastVerifiedLabel: 'آخری سیکیورٹی تصدیق',
-    secEmailProviderNotice: 'ای میل OTP بھیجنے کے لیے سرور پر RESEND_API_KEY اور AUTH_EMAIL_FROM (یا AUTH_EMAIL_WEBHOOK_URL) سیٹ ہونا ضروری ہے۔',
-    secOfflineUnavailableNote: '2FA یا ایپ PIN تبدیل کرنے کے لیے انٹرنیٹ کنکشن ضروری ہے۔',
+    secOfflineUnavailableNote: 'ایپ PIN تبدیل کرنے کے لیے انٹرنیٹ کنکشن ضروری ہے۔',
   },
 };
 

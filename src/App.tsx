@@ -123,17 +123,12 @@ import {
 } from './lib/omnichannelOrders';
 import { hasConfiguredAdmin } from './lib/pinSecurity';
 import {
-  ApiUnavailableFallbackError,
-  applyVerifiedSupabaseSession,
   clearAppPinUnlockedForSession,
   fetchAccountSecuritySettings,
   isAppPinUnlockedForSession,
   loadAppPinState,
   markAppPinUnlockedForSession,
   readAppPinStateSync,
-  resendLogin2FaOtp,
-  startLoginWith2Fa,
-  verifyLogin2FaOtp,
 } from './lib/securityClient';
 import { generateUuid } from './lib/idUtils';
 import { canAccessTab, hasRolePermission, type RoleAction } from './lib/rbac';
@@ -1055,48 +1050,14 @@ export default function App() {
   };
 
   const handleSignIn = async (email: string, password: string) => {
-    if (isSupabaseConfigured) {
-      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-        throw new Error(
-          'Internet connection is required for sign-in. Offline mode only works for an already signed-in store.'
-        );
-      }
-      try {
-        const res = await startLoginWith2Fa(email, password);
-        if (res.requires2fa && res.challenge) {
-          throw new (await import('./lib/securityClient')).TwoFactorRequiredError(
-            res.challenge
-          );
-        }
-        if (res.user && res.session) {
-          await applyVerifiedSupabaseSession(res.session);
-          await saveOfflineAuthContext(res.user, res.session);
-          setUser(res.user);
-          setActiveTab('pos');
-          return;
-        }
-      } catch (err) {
-        if (!(err instanceof ApiUnavailableFallbackError)) {
-          throw err;
-        }
-      }
+    if (isSupabaseConfigured && typeof navigator !== 'undefined' && navigator.onLine === false) {
+      throw new Error(
+        'Internet connection is required for sign-in. Offline mode only works for an already signed-in store.'
+      );
     }
-
     const signedIn = await signInShopkeeper(email, password);
     setUser(signedIn);
     setActiveTab('pos');
-  };
-
-  const handleVerify2FaOtp = async (challengeId: string, code: string) => {
-    const res = await verifyLogin2FaOtp(challengeId, code);
-    await applyVerifiedSupabaseSession(res.session);
-    await saveOfflineAuthContext(res.user, res.session);
-    setUser(res.user);
-    setActiveTab('pos');
-  };
-
-  const handleResend2FaOtp = async (challengeId: string) => {
-    return resendLogin2FaOtp(challengeId);
   };
 
   const handleSignUp = async (
@@ -4097,8 +4058,6 @@ export default function App() {
           lang={lang}
           onToggleLanguage={handleToggleLanguage}
           onSignIn={handleSignIn}
-          onVerify2FaOtp={handleVerify2FaOtp}
-          onResend2FaOtp={handleResend2FaOtp}
           onSignUp={handleSignUp}
           t={t}
         />
@@ -4630,15 +4589,6 @@ export default function App() {
           isOffline={!isEffectiveOnline}
           lang={lang}
           onUnlocked={(ver) => {
-            markAppPinUnlockedForSession(user.id, ver);
-            setAppPinState({
-              checkedUserId: user.id,
-              enabled: true,
-              version: ver,
-              unlocked: true,
-            });
-          }}
-          onRecoveryCompleted={(ver) => {
             markAppPinUnlockedForSession(user.id, ver);
             setAppPinState({
               checkedUserId: user.id,

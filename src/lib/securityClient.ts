@@ -7,14 +7,11 @@ import {
 } from './pinSecurity';
 import {
   getAuthenticatedRequestHeaders,
-  isSupabaseConfigured,
   supabase,
 } from './supabaseClient';
 import type {
   AccountSecuritySettingsSummary,
   AppPinLocalState,
-  PendingEmail2FaChallenge,
-  ShopkeeperUser,
 } from '../types';
 
 const APP_PIN_MAX_ATTEMPTS = 5;
@@ -26,22 +23,6 @@ function appPinStateStorageKey(userId: string): string {
 
 function appPinUnlockedSessionKey(userId: string): string {
   return `smartbitz_app_pin_unlocked_${userId}_v1`;
-}
-
-export class TwoFactorRequiredError extends Error {
-  challenge: PendingEmail2FaChallenge;
-  constructor(challenge: PendingEmail2FaChallenge) {
-    super('Email two-factor verification required.');
-    this.name = 'TwoFactorRequiredError';
-    this.challenge = challenge;
-  }
-}
-
-export class ApiUnavailableFallbackError extends Error {
-  constructor(message = 'Auth API endpoint unavailable') {
-    super(message);
-    this.name = 'ApiUnavailableFallbackError';
-  }
 }
 
 function readLocalStorageJson<T>(key: string): T | null {
@@ -250,181 +231,6 @@ export async function fetchAccountSecuritySettings(
   }
 }
 
-export interface SignIn2FaStartResponse {
-  requires2fa: boolean;
-  challenge?: PendingEmail2FaChallenge;
-  user?: ShopkeeperUser;
-  session?: {
-    access_token: string;
-    refresh_token: string;
-    expires_at?: number;
-  };
-}
-
-export async function startLoginWith2Fa(
-  email: string,
-  password: string
-): Promise<SignIn2FaStartResponse> {
-  const res = await fetch(resolveApiUrl('/api/auth/2fa/login-start'), {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ email: email.trim().toLowerCase(), password }),
-  });
-
-  if (res.status === 404) {
-    throw new ApiUnavailableFallbackError();
-  }
-
-  const json = (await res.json().catch(() => ({}))) as {
-    ok?: boolean;
-    requires2fa?: boolean;
-    challenge?: PendingEmail2FaChallenge;
-    user?: ShopkeeperUser;
-    session?: {
-      access_token: string;
-      refresh_token: string;
-      expires_at?: number;
-    };
-    error?: string;
-  };
-
-  if (!res.ok || !json.ok) {
-    throw new Error(json.error || 'Invalid email or password.');
-  }
-
-  return {
-    requires2fa: Boolean(json.requires2fa),
-    challenge: json.challenge,
-    user: json.user,
-    session: json.session,
-  };
-}
-
-export async function verifyLogin2FaOtp(
-  challengeId: string,
-  code: string
-): Promise<{
-  user: ShopkeeperUser;
-  session: {
-    access_token: string;
-    refresh_token: string;
-    expires_at?: number;
-  };
-}> {
-  const res = await fetch(resolveApiUrl('/api/auth/2fa/login-verify'), {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ challengeId, code: code.trim() }),
-  });
-  const json = (await res.json().catch(() => ({}))) as {
-    ok?: boolean;
-    user?: ShopkeeperUser;
-    session?: {
-      access_token: string;
-      refresh_token: string;
-      expires_at?: number;
-    };
-    error?: string;
-  };
-  if (!res.ok || !json.ok || !json.user || !json.session) {
-    throw new Error(json.error || 'Verification code is invalid or expired.');
-  }
-  return { user: json.user, session: json.session };
-}
-
-export async function resendLogin2FaOtp(
-  challengeId: string
-): Promise<PendingEmail2FaChallenge> {
-  const res = await fetch(resolveApiUrl('/api/auth/2fa/login-resend'), {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ challengeId }),
-  });
-  const json = (await res.json().catch(() => ({}))) as {
-    ok?: boolean;
-    challenge?: PendingEmail2FaChallenge;
-    error?: string;
-  };
-  if (!res.ok || !json.ok || !json.challenge) {
-    throw new Error(json.error || 'Unable to resend verification code.');
-  }
-  return json.challenge;
-}
-
-export async function applyVerifiedSupabaseSession(session: {
-  access_token: string;
-  refresh_token: string;
-}): Promise<void> {
-  if (isSupabaseConfigured && supabase) {
-    const { error } = await supabase.auth.setSession({
-      access_token: session.access_token,
-      refresh_token: session.refresh_token,
-    });
-    if (error) {
-      throw new Error(error.message || 'Unable to establish authenticated session.');
-    }
-  }
-}
-
-export async function request2FaSettingsChallenge(
-  action: 'enable' | 'disable',
-  currentPassword: string
-): Promise<PendingEmail2FaChallenge> {
-  const res = await fetchAuthenticatedSecurityApi('/api/security/2fa/challenge', {
-    method: 'POST',
-    body: JSON.stringify({ action, currentPassword }),
-  });
-  const json = (await res.json().catch(() => ({}))) as {
-    ok?: boolean;
-    challenge?: PendingEmail2FaChallenge;
-    error?: string;
-  };
-  if (!res.ok || !json.ok || !json.challenge) {
-    const statusHint = !res.ok && !json.error ? ` (HTTP ${res.status})` : '';
-    throw new Error(json.error || `Unable to send 2FA verification email${statusHint}.`);
-  }
-  return json.challenge;
-}
-
-export async function resend2FaSettingsChallenge(
-  challengeId: string
-): Promise<PendingEmail2FaChallenge> {
-  const res = await fetchAuthenticatedSecurityApi('/api/security/2fa/challenge-resend', {
-    method: 'POST',
-    body: JSON.stringify({ challengeId }),
-  });
-  const json = (await res.json().catch(() => ({}))) as {
-    ok?: boolean;
-    challenge?: PendingEmail2FaChallenge;
-    error?: string;
-  };
-  if (!res.ok || !json.ok || !json.challenge) {
-    const statusHint = !res.ok && !json.error ? ` (HTTP ${res.status})` : '';
-    throw new Error(json.error || `Unable to resend verification code${statusHint}.`);
-  }
-  return json.challenge;
-}
-
-export async function confirm2FaToggle(
-  action: 'enable' | 'disable',
-  challengeId: string,
-  code: string
-): Promise<AccountSecuritySettingsSummary> {
-  const res = await fetchAuthenticatedSecurityApi('/api/security/2fa/toggle', {
-    method: 'POST',
-    body: JSON.stringify({ action, challengeId, code: code.trim() }),
-  });
-  const json = (await res.json().catch(() => ({}))) as {
-    ok?: boolean;
-    settings?: AccountSecuritySettingsSummary;
-    error?: string;
-  };
-  if (!res.ok || !json.ok || !json.settings) {
-    throw new Error(json.error || 'Failed to update Email 2FA setting.');
-  }
-  return json.settings;
-}
-
 export async function setOrChangeAppPin(params: {
   userId: string;
   newPin: string;
@@ -529,7 +335,7 @@ export async function verifyAppPinUnlock(params: {
       ok: false,
       lockedUntilMs: local.lockedUntilMs,
       attemptsRemaining: 0,
-      error: `Too many incorrect PIN attempts. Try again in ${secs}s or use Forgot PIN.`,
+      error: `Too many incorrect PIN attempts. Try again in ${secs}s or sign out and sign back in.`,
     };
   }
 
@@ -630,120 +436,4 @@ export async function verifyAppPinUnlock(params: {
   });
   markAppPinUnlockedForSession(params.userId, local.appPinVersion);
   return { ok: true, appPinVersion: local.appPinVersion };
-}
-
-// ---------- Forgot PIN Email Recovery (Online Only) ----------
-
-export async function startPinRecoveryEmail(): Promise<PendingEmail2FaChallenge> {
-  const headers = await getAuthenticatedRequestHeaders();
-  const res = await fetch(resolveApiUrl('/api/auth/pin-recovery/start'), {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({}),
-  });
-  const json = (await res.json().catch(() => ({}))) as {
-    ok?: boolean;
-    challenge?: PendingEmail2FaChallenge;
-    error?: string;
-  };
-  if (!res.ok || !json.ok || !json.challenge) {
-    throw new Error(json.error || 'Unable to send PIN recovery verification email.');
-  }
-  return json.challenge;
-}
-
-export async function resendPinRecoveryEmail(
-  challengeId: string
-): Promise<PendingEmail2FaChallenge> {
-  const headers = await getAuthenticatedRequestHeaders();
-  const res = await fetch(resolveApiUrl('/api/auth/pin-recovery/resend'), {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({ challengeId }),
-  });
-  const json = (await res.json().catch(() => ({}))) as {
-    ok?: boolean;
-    challenge?: PendingEmail2FaChallenge;
-    error?: string;
-  };
-  if (!res.ok || !json.ok || !json.challenge) {
-    throw new Error(json.error || 'Unable to resend recovery code.');
-  }
-  return json.challenge;
-}
-
-export async function verifyPinRecoveryCode(
-  challengeId: string,
-  code: string
-): Promise<{ recoveryToken: string; expiresAt: string }> {
-  const headers = await getAuthenticatedRequestHeaders();
-  const res = await fetch(resolveApiUrl('/api/auth/pin-recovery/verify'), {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({ challengeId, code: code.trim() }),
-  });
-  const json = (await res.json().catch(() => ({}))) as {
-    ok?: boolean;
-    recoveryToken?: string;
-    expiresAt?: string;
-    error?: string;
-  };
-  if (!res.ok || !json.ok || !json.recoveryToken) {
-    throw new Error(json.error || 'Recovery verification code is invalid or expired.');
-  }
-  return {
-    recoveryToken: json.recoveryToken,
-    expiresAt: json.expiresAt || new Date(Date.now() + 600000).toISOString(),
-  };
-}
-
-export async function completePinRecoveryReset(params: {
-  userId: string;
-  recoveryToken: string;
-  newPin: string;
-  confirmPin: string;
-}): Promise<{ summary: AccountSecuritySettingsSummary; localState: AppPinLocalState }> {
-  const cleanPin = params.newPin.trim();
-  if (!isValidAppPinFormat(cleanPin)) {
-    throw new Error('New App PIN must be 4 to 6 numeric digits.');
-  }
-  if (cleanPin !== params.confirmPin.trim()) {
-    throw new Error('New App PIN and confirmation PIN do not match.');
-  }
-
-  const headers = await getAuthenticatedRequestHeaders();
-  const res = await fetch(resolveApiUrl('/api/auth/pin-recovery/complete'), {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({
-      recoveryToken: params.recoveryToken,
-      newPin: cleanPin,
-      confirmPin: params.confirmPin.trim(),
-    }),
-  });
-  const json = (await res.json().catch(() => ({}))) as {
-    ok?: boolean;
-    settings?: AccountSecuritySettingsSummary;
-    error?: string;
-  };
-  if (!res.ok || !json.ok || !json.settings) {
-    throw new Error(json.error || 'Unable to complete App PIN recovery reset.');
-  }
-
-  // Clear stale cached verification first, then save fresh verifier tied to bumped appPinVersion
-  clearAppPinUnlockedForSession(params.userId);
-  const localVerifierHash = await hashAppPinAsync(cleanPin);
-  const localState: AppPinLocalState = {
-    userId: params.userId,
-    appPinEnabled: true,
-    appPinVersion: json.settings.appPinVersion,
-    localVerifierHash,
-    failedAttempts: 0,
-    lockedUntilMs: null,
-    lastSecurityVerifiedAt: json.settings.lastSecurityVerifiedAt ?? new Date().toISOString(),
-    updatedAt: new Date().toISOString(),
-  };
-  await saveAppPinState(localState);
-  markAppPinUnlockedForSession(params.userId, json.settings.appPinVersion);
-  return { summary: json.settings, localState };
 }

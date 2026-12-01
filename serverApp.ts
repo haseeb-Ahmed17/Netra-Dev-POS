@@ -38,7 +38,6 @@ import {
   registerSecurityAuthRoutes,
   type PasswordVerifierFn,
   type SecurityAuthEnvConfig,
-  type SecurityEmailSenderFn,
 } from './serverSecurityAuth';
 
 function isRpcMissingError(message?: string | null): boolean {
@@ -844,10 +843,8 @@ export interface CreatePosExpressAppOptions {
   ) => Promise<{ role: EmployeeRole | null; employeeId: string | null }>;
   securityStoreOverride?: SecurityAuthMemoryStore;
   securityEnvOverride?: SecurityAuthEnvConfig;
-  securityEmailSenderOverride?: SecurityEmailSenderFn;
   securityPasswordVerifierOverride?: PasswordVerifierFn;
   securityNowMsOverride?: () => number;
-  securityEmailFetchOverride?: typeof fetch;
 }
 
 export function createPosExpressApp(options?: CreatePosExpressAppOptions) {
@@ -2415,10 +2412,8 @@ export function createPosExpressApp(options?: CreatePosExpressAppOptions) {
     signingKey: SESSION_SIGNING_KEY,
     memoryStore: options?.securityStoreOverride,
     env: options?.securityEnvOverride,
-    emailSenderOverride: options?.securityEmailSenderOverride,
     passwordVerifierOverride: options?.securityPasswordVerifierOverride,
     nowMs: options?.securityNowMsOverride,
-    emailFetchOverride: options?.securityEmailFetchOverride,
     authenticateReq,
   });
 
