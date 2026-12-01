@@ -109,6 +109,7 @@ export interface SecurityRouteDeps {
   emailSenderOverride?: SecurityEmailSenderFn;
   passwordVerifierOverride?: PasswordVerifierFn;
   nowMs?: () => number;
+  emailFetchOverride?: typeof fetch;
   authenticateReq: (
     req: Request
   ) => Promise<{ id: string; email: string; emailConfirmed: boolean; jwt: string } | null>;
@@ -120,6 +121,80 @@ function clampInt(raw: unknown, fallback: number, min: number, max: number): num
   return Math.min(max, Math.max(min, Math.round(num)));
 }
 
+function stripZeroWidthAndControl(value: string): string {
+  return value.replace(/[\u200B-\u200D\uFEFF\r\n]/g, '').trim();
+}
+
+function stripMatchingOuterQuotes(value: string): string {
+  let cleaned = stripZeroWidthAndControl(value);
+  while (
+    cleaned.length >= 2 &&
+    ((cleaned.startsWith('"') && cleaned.endsWith('"')) ||
+      (cleaned.startsWith("'") && cleaned.endsWith("'")))
+  ) {
+    cleaned = cleaned.slice(1, -1).trim();
+  }
+  return cleaned;
+}
+
+function sanitizeResendApiKey(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  let cleaned = stripMatchingOuterQuotes(raw);
+  if (/^bearer\s+/i.test(cleaned)) {
+    cleaned = cleaned.replace(/^bearer\s+/i, '').trim();
+  }
+  return cleaned;
+}
+
+function sanitizeEmailFromEnv(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  return stripMatchingOuterQuotes(raw);
+}
+
+function sanitizeEmailWebhookEnv(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  return stripMatchingOuterQuotes(raw);
+}
+
+const EMAIL_ADDRESS_RE = /^[^\s@<>()[\],;:]+@[^\s@<>()[\],;:]+\.[^\s@<>()[\],;:]{2,}$/;
+
+export function parseSenderEmailHeader(rawFrom: string): {
+  valid: boolean;
+  fromHeader: string;
+  address: string;
+  domain: string;
+  isPlaceholderDomain: boolean;
+} {
+  const normalized = sanitizeEmailFromEnv(rawFrom);
+  if (!normalized) {
+    return {
+      valid: false,
+      fromHeader: '',
+      address: '',
+      domain: '',
+      isPlaceholderDomain: false,
+    };
+  }
+  const angleMatch = /^(?:(.*?)\s*)?<([^<>]+)>$/.exec(normalized);
+  const candidateEmail = (angleMatch ? angleMatch[2] : normalized).trim().toLowerCase();
+  const valid = EMAIL_ADDRESS_RE.test(candidateEmail);
+  const domain = valid ? candidateEmail.split('@')[1] || '' : '';
+  const isPlaceholderDomain = domain === 'yourdomain.com';
+  return {
+    valid,
+    fromHeader: normalized,
+    address: candidateEmail,
+    domain,
+    isPlaceholderDomain,
+  };
+}
+
+function redactSensitiveTokens(text: string): string {
+  return text
+    .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [REDACTED]')
+    .replace(/\bre_[A-Za-z0-9_]{6,}\b/g, 're_[REDACTED]');
+}
+
 export function resolveSecurityAuthConfig(
   override?: SecurityAuthEnvConfig
 ): Required<Omit<SecurityAuthEnvConfig, 'resendApiKey' | 'emailFrom' | 'emailWebhookUrl'>> & {
@@ -128,9 +203,11 @@ export function resolveSecurityAuthConfig(
   emailWebhookUrl: string;
 } {
   return {
-    resendApiKey: (override?.resendApiKey ?? process.env.RESEND_API_KEY ?? '').trim(),
-    emailFrom: (override?.emailFrom ?? process.env.AUTH_EMAIL_FROM ?? '').trim(),
-    emailWebhookUrl: (override?.emailWebhookUrl ?? process.env.AUTH_EMAIL_WEBHOOK_URL ?? '').trim(),
+    resendApiKey: sanitizeResendApiKey(override?.resendApiKey ?? process.env.RESEND_API_KEY ?? ''),
+    emailFrom: sanitizeEmailFromEnv(override?.emailFrom ?? process.env.AUTH_EMAIL_FROM ?? ''),
+    emailWebhookUrl: sanitizeEmailWebhookEnv(
+      override?.emailWebhookUrl ?? process.env.AUTH_EMAIL_WEBHOOK_URL ?? ''
+    ),
     otpTtlSeconds: clampInt(
       override?.otpTtlSeconds ?? process.env.EMAIL_2FA_OTP_TTL_SECONDS,
       600,
@@ -297,10 +374,26 @@ export function isEmailProviderConfigured(
 async function dispatchOtpEmail(
   payload: SecurityEmailDispatchPayload,
   config: ReturnType<typeof resolveSecurityAuthConfig>,
-  emailSenderOverride?: SecurityEmailSenderFn
+  emailSenderOverride?: SecurityEmailSenderFn,
+  fetchImpl: typeof fetch = fetch
 ): Promise<{ ok: boolean; code?: string; error?: string }> {
   if (emailSenderOverride) {
     return emailSenderOverride(payload);
+  }
+
+  const recipientEmail = stripZeroWidthAndControl(payload.to).toLowerCase();
+  const recipientMasked = maskEmailAddress(recipientEmail);
+  if (!EMAIL_ADDRESS_RE.test(recipientEmail)) {
+    console.error('[SmartBitz Security Email]', {
+      stage: 'invalid_recipient',
+      purpose: payload.purpose,
+      recipientMasked,
+    });
+    return {
+      ok: false,
+      code: 'INVALID_RECIPIENT_EMAIL',
+      error: 'Account email address is invalid for OTP delivery.',
+    };
   }
 
   const subjectByPurpose: Record<EmailOtpPurpose, string> = {
@@ -318,6 +411,11 @@ async function dispatchOtpEmail(
   };
 
   const subject = subjectByPurpose[payload.purpose];
+  const plainText = [
+    'SmartBitz POS Security Code',
+    `Use this 6-digit verification code to ${labelByPurpose[payload.purpose]}: ${payload.code}`,
+    `This code expires in ${payload.expiresInMinutes} minute(s). Never share this code with anyone.`,
+  ].join('\n\n');
   const html = `
     <div style="font-family:Inter,Arial,sans-serif;max-width:480px;margin:0 auto;padding:24px;border:1px solid #e2e8f0;border-radius:12px;color:#0f172a;">
       <h2 style="margin:0 0 12px 0;font-size:18px;">SmartBitz POS Security Code</h2>
@@ -334,53 +432,141 @@ async function dispatchOtpEmail(
   `.trim();
 
   if (config.resendApiKey && config.emailFrom) {
+    const parsedSender = parseSenderEmailHeader(config.emailFrom);
+    if (!parsedSender.valid || parsedSender.isPlaceholderDomain) {
+      const reason = parsedSender.isPlaceholderDomain
+        ? 'AUTH_EMAIL_FROM still uses placeholder domain yourdomain.com. Configure a verified Resend sender email.'
+        : 'AUTH_EMAIL_FROM format is invalid. Use "SmartBitz POS <verified@yourdomain.com>" or "verified@yourdomain.com".';
+      console.error('[SmartBitz Security Email]', {
+        stage: 'invalid_email_from',
+        purpose: payload.purpose,
+        recipientMasked,
+        senderDomain: parsedSender.domain || '(invalid)',
+        isPlaceholderDomain: parsedSender.isPlaceholderDomain,
+      });
+      return {
+        ok: false,
+        code: 'INVALID_EMAIL_SENDER',
+        error: reason,
+      };
+    }
+
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 8000);
     try {
-      const resp = await fetch('https://api.resend.com/emails', {
+      const resp = await fetchImpl('https://api.resend.com/emails', {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${config.resendApiKey}`,
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
-          from: config.emailFrom,
-          to: [payload.to],
+          from: parsedSender.fromHeader,
+          to: [recipientEmail],
           subject,
           html,
+          text: plainText,
         }),
+        signal: controller.signal,
       });
+      const rawBody = await resp.text().catch(() => '');
+      let parsedBody: Record<string, unknown> | null = null;
+      if (rawBody) {
+        try {
+          parsedBody = JSON.parse(rawBody) as Record<string, unknown>;
+        } catch {
+          parsedBody = null;
+        }
+      }
+
       if (!resp.ok) {
-        const text = await resp.text().catch(() => '');
+        const providerName =
+          typeof parsedBody?.name === 'string' ? parsedBody.name : undefined;
+        const rawProviderMsg =
+          typeof parsedBody?.message === 'string'
+            ? parsedBody.message
+            : typeof parsedBody?.error === 'string'
+            ? parsedBody.error
+            : !rawBody.trim().startsWith('<')
+            ? rawBody
+            : '';
+        const cleanMsg = redactSensitiveTokens(rawProviderMsg).trim().slice(0, 280);
+        console.error('[SmartBitz Security Email]', {
+          stage: 'resend_api_rejected',
+          purpose: payload.purpose,
+          status: resp.status,
+          providerName,
+          senderDomain: parsedSender.domain,
+          recipientMasked,
+          message: cleanMsg || `HTTP ${resp.status}`,
+        });
         return {
           ok: false,
           code: 'EMAIL_DELIVERY_FAILED',
-          error: `Email provider rejected delivery (${resp.status})${text ? `: ${text.slice(0, 140)}` : ''}.`,
+          error: `Email provider rejected delivery (${resp.status})${cleanMsg ? `: ${cleanMsg}` : ''}.`,
         };
       }
+
+      const emailId = typeof parsedBody?.id === 'string' ? parsedBody.id : undefined;
+      console.info('[SmartBitz Security Email]', {
+        stage: 'resend_sent',
+        purpose: payload.purpose,
+        emailId,
+        senderDomain: parsedSender.domain,
+        recipientMasked,
+      });
       return { ok: true };
     } catch (err) {
+      const isTimeout = err instanceof Error && err.name === 'AbortError';
+      const rawErrMsg = isTimeout
+        ? 'Email delivery service timed out. Please try again.'
+        : err instanceof Error
+        ? err.message
+        : 'Unable to reach email delivery service.';
+      const safeErrMsg = redactSensitiveTokens(rawErrMsg);
+      console.error('[SmartBitz Security Email]', {
+        stage: 'resend_network_error',
+        purpose: payload.purpose,
+        senderDomain: parsedSender.domain,
+        recipientMasked,
+        isTimeout,
+        message: safeErrMsg,
+      });
       return {
         ok: false,
         code: 'EMAIL_DELIVERY_FAILED',
-        error: err instanceof Error ? err.message : 'Unable to reach email delivery service.',
+        error: safeErrMsg,
       };
+    } finally {
+      clearTimeout(timeoutId);
     }
   }
 
   if (config.emailWebhookUrl) {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 8000);
     try {
-      const resp = await fetch(config.emailWebhookUrl, {
+      const resp = await fetchImpl(config.emailWebhookUrl, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          to: payload.to,
+          to: recipientEmail,
           subject,
           purpose: payload.purpose,
           code: payload.code,
           expiresInMinutes: payload.expiresInMinutes,
           html,
+          text: plainText,
         }),
+        signal: controller.signal,
       });
       if (!resp.ok) {
+        console.error('[SmartBitz Security Email]', {
+          stage: 'webhook_rejected',
+          purpose: payload.purpose,
+          status: resp.status,
+          recipientMasked,
+        });
         return {
           ok: false,
           code: 'EMAIL_DELIVERY_FAILED',
@@ -389,14 +575,38 @@ async function dispatchOtpEmail(
       }
       return { ok: true };
     } catch (err) {
+      const isTimeout = err instanceof Error && err.name === 'AbortError';
+      const safeErrMsg = redactSensitiveTokens(
+        isTimeout
+          ? 'Email delivery webhook timed out. Please try again.'
+          : err instanceof Error
+          ? err.message
+          : 'Unable to reach custom email webhook.'
+      );
+      console.error('[SmartBitz Security Email]', {
+        stage: 'webhook_network_error',
+        purpose: payload.purpose,
+        recipientMasked,
+        isTimeout,
+        message: safeErrMsg,
+      });
       return {
         ok: false,
         code: 'EMAIL_DELIVERY_FAILED',
-        error: err instanceof Error ? err.message : 'Unable to reach custom email webhook.',
+        error: safeErrMsg,
       };
+    } finally {
+      clearTimeout(timeoutId);
     }
   }
 
+  console.warn('[SmartBitz Security Email]', {
+    stage: 'provider_not_configured',
+    purpose: payload.purpose,
+    hasResendApiKey: Boolean(config.resendApiKey),
+    hasEmailFrom: Boolean(config.emailFrom),
+    hasEmailWebhookUrl: Boolean(config.emailWebhookUrl),
+  });
   return {
     ok: false,
     code: 'EMAIL_PROVIDER_NOT_CONFIGURED',
@@ -440,11 +650,14 @@ function toSafeSummary(
 }
 
 export function registerSecurityAuthRoutes(app: Express, deps: SecurityRouteDeps): void {
-  const config = resolveSecurityAuthConfig(deps.env);
+  const getConfig = () => resolveSecurityAuthConfig(deps.env);
+  const config = getConfig();
   const mem = deps.memoryStore ?? new SecurityAuthMemoryStore();
   const getNowMs = () => (deps.nowMs ? deps.nowMs() : Date.now());
   const rateTracker = new Map<string, number[]>();
-  const emailProviderOk = isEmailProviderConfigured(config, deps.emailSenderOverride);
+  const getEmailProviderOk = () =>
+    isEmailProviderConfigured(getConfig(), deps.emailSenderOverride);
+  const emailProviderOk = getEmailProviderOk();
 
   const checkRateLimit = (bucketKey: string): { allowed: boolean; retryAfterSeconds: number } => {
     const now = getNowMs();
@@ -692,8 +905,9 @@ export function registerSecurityAuthRoutes(app: Express, deps: SecurityRouteDeps
         expiresInMinutes: Math.max(1, Math.round(config.otpTtlSeconds / 60)),
         shopName: params.sessionBundle?.user.shopName,
       },
-      config,
-      deps.emailSenderOverride
+      getConfig(),
+      deps.emailSenderOverride,
+      deps.emailFetchOverride
     );
 
     if (!delivery.ok) {
@@ -851,8 +1065,9 @@ export function registerSecurityAuthRoutes(app: Express, deps: SecurityRouteDeps
         code: newCode,
         expiresInMinutes: Math.max(1, Math.round(config.otpTtlSeconds / 60)),
       },
-      config,
-      deps.emailSenderOverride
+      getConfig(),
+      deps.emailSenderOverride,
+      deps.emailFetchOverride
     );
 
     if (!delivery.ok) {
@@ -990,152 +1205,176 @@ export function registerSecurityAuthRoutes(app: Express, deps: SecurityRouteDeps
   // =========================================================================
 
   app.post('/api/auth/2fa/login-start', async (req: Request, res: Response) => {
-    const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
-    const password = typeof req.body?.password === 'string' ? req.body.password : '';
-    if (!email || !password) {
-      return res.status(400).json({
-        ok: false,
-        code: 'CREDENTIALS_REQUIRED',
-        error: 'Email and password are required.',
-      });
-    }
+    try {
+      const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+      const password = typeof req.body?.password === 'string' ? req.body.password : '';
+      if (!email || !password) {
+        return res.status(400).json({
+          ok: false,
+          code: 'CREDENTIALS_REQUIRED',
+          error: 'Email and password are required.',
+        });
+      }
 
-    const authRes = await verifyPassword(email, password);
-    if (!authRes.ok || !authRes.user || !authRes.session) {
-      return res.status(authRes.status ?? 401).json({
-        ok: false,
-        code: 'INVALID_CREDENTIALS',
-        error: authRes.error || 'Invalid email or password.',
-      });
-    }
+      const authRes = await verifyPassword(email, password);
+      if (!authRes.ok || !authRes.user || !authRes.session) {
+        return res.status(authRes.status ?? 401).json({
+          ok: false,
+          code: 'INVALID_CREDENTIALS',
+          error: authRes.error || 'Invalid email or password.',
+        });
+      }
 
-    const settings = await getSecurityRecord(authRes.user.id);
-    if (!settings.email_2fa_enabled) {
+      const settings = await getSecurityRecord(authRes.user.id);
+      if (!settings.email_2fa_enabled) {
+        return res.json({
+          ok: true,
+          requires2fa: false,
+          user: {
+            id: authRes.user.id,
+            email: authRes.user.email,
+            shopName: authRes.user.shopName,
+          },
+          session: authRes.session,
+        });
+      }
+
+      const challengeRes = await createAndSendChallenge({
+        userId: authRes.user.id,
+        email: authRes.user.email,
+        purpose: 'login_2fa',
+        sessionBundle: {
+          user: {
+            id: authRes.user.id,
+            email: authRes.user.email,
+            shopName: authRes.user.shopName,
+          },
+          session: authRes.session,
+        },
+      });
+
+      if (challengeRes.ok === false) {
+        return res.status(challengeRes.status).json({
+          ok: false,
+          code: challengeRes.code,
+          retryAfterSeconds: challengeRes.retryAfterSeconds,
+          error: challengeRes.error,
+        });
+      }
+
       return res.json({
         ok: true,
-        requires2fa: false,
-        user: {
-          id: authRes.user.id,
-          email: authRes.user.email,
-          shopName: authRes.user.shopName,
-        },
-        session: authRes.session,
+        requires2fa: true,
+        challenge: challengeRes.challenge,
       });
+    } catch (err) {
+      const message = redactSensitiveTokens(
+        err instanceof Error ? err.message : 'Unable to start Email 2FA sign-in.'
+      );
+      console.error('[SmartBitz Security Route]', { route: '/api/auth/2fa/login-start', message });
+      return res.status(500).json({ ok: false, error: message });
     }
-
-    const challengeRes = await createAndSendChallenge({
-      userId: authRes.user.id,
-      email: authRes.user.email,
-      purpose: 'login_2fa',
-      sessionBundle: {
-        user: {
-          id: authRes.user.id,
-          email: authRes.user.email,
-          shopName: authRes.user.shopName,
-        },
-        session: authRes.session,
-      },
-    });
-
-    if (challengeRes.ok === false) {
-      return res.status(challengeRes.status).json({
-        ok: false,
-        code: challengeRes.code,
-        retryAfterSeconds: challengeRes.retryAfterSeconds,
-        error: challengeRes.error,
-      });
-    }
-
-    return res.json({
-      ok: true,
-      requires2fa: true,
-      challenge: challengeRes.challenge,
-    });
   });
 
   app.post('/api/auth/2fa/login-verify', async (req: Request, res: Response) => {
-    const challengeId =
-      typeof req.body?.challengeId === 'string' ? req.body.challengeId.trim() : '';
-    const code = typeof req.body?.code === 'string' ? req.body.code.trim() : '';
-    if (!challengeId || !code) {
-      return res.status(400).json({
-        ok: false,
-        code: 'INVALID_REQUEST',
-        error: 'Verification session ID and 6-digit code are required.',
+    try {
+      const challengeId =
+        typeof req.body?.challengeId === 'string' ? req.body.challengeId.trim() : '';
+      const code = typeof req.body?.code === 'string' ? req.body.code.trim() : '';
+      if (!challengeId || !code) {
+        return res.status(400).json({
+          ok: false,
+          code: 'INVALID_REQUEST',
+          error: 'Verification session ID and 6-digit code are required.',
+        });
+      }
+
+      const verified = await verifyChallengeCode({
+        challengeId,
+        code,
+        expectedPurpose: 'login_2fa',
       });
-    }
 
-    const verified = await verifyChallengeCode({
-      challengeId,
-      code,
-      expectedPurpose: 'login_2fa',
-    });
+      if (verified.ok === false) {
+        return res.status(verified.status).json({
+          ok: false,
+          code: verified.code,
+          attemptsRemaining: verified.attemptsRemaining,
+          error: verified.error,
+        });
+      }
 
-    if (verified.ok === false) {
-      return res.status(verified.status).json({
-        ok: false,
-        code: verified.code,
-        attemptsRemaining: verified.attemptsRemaining,
-        error: verified.error,
+      const sealed = verified.challenge.encrypted_session;
+      const bundle = sealed
+        ? unsealSessionPayload<{
+            user: { id: string; email: string; shopName: string };
+            session: VerifiedPasswordAuthResult['session'];
+          }>(sealed, deps.signingKey)
+        : null;
+
+      if (!bundle?.user || !bundle?.session) {
+        return res.status(400).json({
+          ok: false,
+          code: 'SESSION_EXPIRED',
+          error: 'Login session could not be restored. Please sign in again.',
+        });
+      }
+
+      const currentSettings = await getSecurityRecord(bundle.user.id);
+      await saveSecurityRecord({
+        ...currentSettings,
+        last_security_verified_at: new Date(getNowMs()).toISOString(),
       });
-    }
-
-    const sealed = verified.challenge.encrypted_session;
-    const bundle = sealed
-      ? unsealSessionPayload<{
-          user: { id: string; email: string; shopName: string };
-          session: VerifiedPasswordAuthResult['session'];
-        }>(sealed, deps.signingKey)
-      : null;
-
-    if (!bundle?.user || !bundle?.session) {
-      return res.status(400).json({
-        ok: false,
-        code: 'SESSION_EXPIRED',
-        error: 'Login session could not be restored. Please sign in again.',
+      await recordAudit(bundle.user.id, '2fa_login_verified', {
+        emailMasked: maskEmailAddress(bundle.user.email),
       });
+
+      return res.json({
+        ok: true,
+        user: bundle.user,
+        session: bundle.session,
+      });
+    } catch (err) {
+      const message = redactSensitiveTokens(
+        err instanceof Error ? err.message : 'Unable to verify 2FA login code.'
+      );
+      console.error('[SmartBitz Security Route]', { route: '/api/auth/2fa/login-verify', message });
+      return res.status(500).json({ ok: false, error: message });
     }
-
-    const currentSettings = await getSecurityRecord(bundle.user.id);
-    await saveSecurityRecord({
-      ...currentSettings,
-      last_security_verified_at: new Date(getNowMs()).toISOString(),
-    });
-    await recordAudit(bundle.user.id, '2fa_login_verified', {
-      emailMasked: maskEmailAddress(bundle.user.email),
-    });
-
-    return res.json({
-      ok: true,
-      user: bundle.user,
-      session: bundle.session,
-    });
   });
 
   app.post('/api/auth/2fa/login-resend', async (req: Request, res: Response) => {
-    const challengeId =
-      typeof req.body?.challengeId === 'string' ? req.body.challengeId.trim() : '';
-    if (!challengeId) {
-      return res.status(400).json({
-        ok: false,
-        code: 'INVALID_REQUEST',
-        error: 'Challenge ID is required.',
-      });
-    }
+    try {
+      const challengeId =
+        typeof req.body?.challengeId === 'string' ? req.body.challengeId.trim() : '';
+      if (!challengeId) {
+        return res.status(400).json({
+          ok: false,
+          code: 'INVALID_REQUEST',
+          error: 'Challenge ID is required.',
+        });
+      }
 
-    const resent = await resendExistingChallenge({
-      challengeId,
-      expectedPurpose: 'login_2fa',
-    });
-    if (resent.ok === false) {
-      return res.status(resent.status).json({
-        ok: false,
-        code: resent.code,
-        retryAfterSeconds: resent.retryAfterSeconds,
-        error: resent.error,
+      const resent = await resendExistingChallenge({
+        challengeId,
+        expectedPurpose: 'login_2fa',
       });
+      if (resent.ok === false) {
+        return res.status(resent.status).json({
+          ok: false,
+          code: resent.code,
+          retryAfterSeconds: resent.retryAfterSeconds,
+          error: resent.error,
+        });
+      }
+      return res.json({ ok: true, challenge: resent.challenge });
+    } catch (err) {
+      const message = redactSensitiveTokens(
+        err instanceof Error ? err.message : 'Unable to resend 2FA login code.'
+      );
+      console.error('[SmartBitz Security Route]', { route: '/api/auth/2fa/login-resend', message });
+      return res.status(500).json({ ok: false, error: message });
     }
-    return res.json({ ok: true, challenge: resent.challenge });
   });
 
   // =========================================================================
@@ -1151,12 +1390,16 @@ export function registerSecurityAuthRoutes(app: Express, deps: SecurityRouteDeps
       const row = await getSecurityRecord(user.id);
       return res.json({
         ok: true,
-        settings: toSafeSummary(row, emailProviderOk),
+        settings: toSafeSummary(row, getEmailProviderOk()),
       });
     } catch (err) {
+      const message = redactSensitiveTokens(
+        err instanceof Error ? err.message : 'Unable to load account security settings.'
+      );
+      console.error('[SmartBitz Security Route]', { route: '/api/security/settings', message });
       return res.status(500).json({
         ok: false,
-        error: err instanceof Error ? err.message : 'Unable to load account security settings.',
+        error: message,
       });
     }
   });
@@ -1186,7 +1429,26 @@ export function registerSecurityAuthRoutes(app: Express, deps: SecurityRouteDeps
       }
 
       const authCheck = await verifyPassword(user.email, currentPassword);
-      if (!authCheck.ok || authCheck.user?.id !== user.id) {
+      if (!authCheck.ok) {
+        if (authCheck.status && authCheck.status >= 500) {
+          console.error('[SmartBitz Security Route]', {
+            route: '/api/security/2fa/challenge',
+            stage: 'password_reauth_unavailable',
+            status: authCheck.status,
+          });
+          return res.status(authCheck.status).json({
+            ok: false,
+            code: 'AUTH_SERVICE_UNAVAILABLE',
+            error: authCheck.error || 'Authentication service is temporarily unreachable.',
+          });
+        }
+        return res.status(401).json({
+          ok: false,
+          code: 'INVALID_PASSWORD',
+          error: 'Current account password is incorrect.',
+        });
+      }
+      if (authCheck.user?.id !== user.id) {
         return res.status(401).json({
           ok: false,
           code: 'INVALID_PASSWORD',
@@ -1214,9 +1476,17 @@ export function registerSecurityAuthRoutes(app: Express, deps: SecurityRouteDeps
         challenge: challengeRes.challenge,
       });
     } catch (err) {
+      const message = redactSensitiveTokens(
+        err instanceof Error ? err.message : 'Unable to send 2FA verification email.'
+      );
+      console.error('[SmartBitz Security Route]', {
+        route: '/api/security/2fa/challenge',
+        stage: 'unhandled_exception',
+        message,
+      });
       return res.status(500).json({
         ok: false,
-        error: err instanceof Error ? err.message : 'Unable to send 2FA verification email.',
+        error: message,
       });
     }
   });
@@ -1597,211 +1867,243 @@ export function registerSecurityAuthRoutes(app: Express, deps: SecurityRouteDeps
   // =========================================================================
 
   app.post('/api/auth/pin-recovery/start', async (req: Request, res: Response) => {
-    const authUser = await deps.authenticateReq(req);
-    if (!authUser) {
-      // Unauthenticated recovery lookup must never disclose whether an email exists.
-      const candidateEmail =
-        typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
-      return res.status(200).json({
+    try {
+      const authUser = await deps.authenticateReq(req);
+      if (!authUser) {
+        // Unauthenticated recovery lookup must never disclose whether an email exists.
+        const candidateEmail =
+          typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+        return res.status(200).json({
+          ok: true,
+          genericAccepted: true,
+          maskedEmail: candidateEmail ? maskEmailAddress(candidateEmail) : '***',
+          message:
+            'Sign in to your account and open the App PIN lock screen to verify your email and reset your App PIN.',
+        });
+      }
+
+      if (!authUser.email) {
+        return res.status(400).json({
+          ok: false,
+          code: 'EMAIL_MISSING',
+          error: 'No verified email address is linked to this account.',
+        });
+      }
+
+      const settings = await getSecurityRecord(authUser.id);
+      if (!settings.app_pin_enabled) {
+        return res.status(400).json({
+          ok: false,
+          code: 'APP_PIN_NOT_ENABLED',
+          error: 'App PIN lock is not enabled on this account.',
+        });
+      }
+
+      const challengeRes = await createAndSendChallenge({
+        userId: authUser.id,
+        email: authUser.email,
+        purpose: 'pin_recovery',
+      });
+
+      if (challengeRes.ok === false) {
+        return res.status(challengeRes.status).json({
+          ok: false,
+          code: challengeRes.code,
+          retryAfterSeconds: challengeRes.retryAfterSeconds,
+          error: challengeRes.error,
+        });
+      }
+
+      return res.json({
         ok: true,
-        genericAccepted: true,
-        maskedEmail: candidateEmail ? maskEmailAddress(candidateEmail) : '***',
-        message:
-          'Sign in to your account and open the App PIN lock screen to verify your email and reset your App PIN.',
+        challenge: challengeRes.challenge,
       });
+    } catch (err) {
+      const message = redactSensitiveTokens(
+        err instanceof Error ? err.message : 'Unable to send PIN recovery verification email.'
+      );
+      console.error('[SmartBitz Security Route]', { route: '/api/auth/pin-recovery/start', message });
+      return res.status(500).json({ ok: false, error: message });
     }
-
-    if (!authUser.email) {
-      return res.status(400).json({
-        ok: false,
-        code: 'EMAIL_MISSING',
-        error: 'No verified email address is linked to this account.',
-      });
-    }
-
-    const settings = await getSecurityRecord(authUser.id);
-    if (!settings.app_pin_enabled) {
-      return res.status(400).json({
-        ok: false,
-        code: 'APP_PIN_NOT_ENABLED',
-        error: 'App PIN lock is not enabled on this account.',
-      });
-    }
-
-    const challengeRes = await createAndSendChallenge({
-      userId: authUser.id,
-      email: authUser.email,
-      purpose: 'pin_recovery',
-    });
-
-    if (challengeRes.ok === false) {
-      return res.status(challengeRes.status).json({
-        ok: false,
-        code: challengeRes.code,
-        retryAfterSeconds: challengeRes.retryAfterSeconds,
-        error: challengeRes.error,
-      });
-    }
-
-    return res.json({
-      ok: true,
-      challenge: challengeRes.challenge,
-    });
   });
 
   app.post('/api/auth/pin-recovery/resend', async (req: Request, res: Response) => {
-    const authUser = await deps.authenticateReq(req);
-    if (!authUser) {
-      return res.status(401).json({ ok: false, error: 'Authentication required.' });
-    }
-    const challengeId =
-      typeof req.body?.challengeId === 'string' ? req.body.challengeId.trim() : '';
-    if (!challengeId) {
-      return res.status(400).json({ ok: false, error: 'Challenge ID is required.' });
-    }
+    try {
+      const authUser = await deps.authenticateReq(req);
+      if (!authUser) {
+        return res.status(401).json({ ok: false, error: 'Authentication required.' });
+      }
+      const challengeId =
+        typeof req.body?.challengeId === 'string' ? req.body.challengeId.trim() : '';
+      if (!challengeId) {
+        return res.status(400).json({ ok: false, error: 'Challenge ID is required.' });
+      }
 
-    const resent = await resendExistingChallenge({
-      challengeId,
-      expectedPurpose: 'pin_recovery',
-      expectedUserId: authUser.id,
-    });
-    if (resent.ok === false) {
-      return res.status(resent.status).json({
-        ok: false,
-        code: resent.code,
-        retryAfterSeconds: resent.retryAfterSeconds,
-        error: resent.error,
+      const resent = await resendExistingChallenge({
+        challengeId,
+        expectedPurpose: 'pin_recovery',
+        expectedUserId: authUser.id,
       });
+      if (resent.ok === false) {
+        return res.status(resent.status).json({
+          ok: false,
+          code: resent.code,
+          retryAfterSeconds: resent.retryAfterSeconds,
+          error: resent.error,
+        });
+      }
+      return res.json({ ok: true, challenge: resent.challenge });
+    } catch (err) {
+      const message = redactSensitiveTokens(
+        err instanceof Error ? err.message : 'Unable to resend PIN recovery code.'
+      );
+      console.error('[SmartBitz Security Route]', { route: '/api/auth/pin-recovery/resend', message });
+      return res.status(500).json({ ok: false, error: message });
     }
-    return res.json({ ok: true, challenge: resent.challenge });
   });
 
   app.post('/api/auth/pin-recovery/verify', async (req: Request, res: Response) => {
-    const authUser = await deps.authenticateReq(req);
-    if (!authUser) {
-      return res.status(401).json({ ok: false, error: 'Authentication required.' });
-    }
-    const challengeId =
-      typeof req.body?.challengeId === 'string' ? req.body.challengeId.trim() : '';
-    const code = typeof req.body?.code === 'string' ? req.body.code.trim() : '';
-    if (!challengeId || !code) {
-      return res.status(400).json({
-        ok: false,
-        code: 'INVALID_REQUEST',
-        error: 'Recovery challenge ID and 6-digit verification code are required.',
+    try {
+      const authUser = await deps.authenticateReq(req);
+      if (!authUser) {
+        return res.status(401).json({ ok: false, error: 'Authentication required.' });
+      }
+      const challengeId =
+        typeof req.body?.challengeId === 'string' ? req.body.challengeId.trim() : '';
+      const code = typeof req.body?.code === 'string' ? req.body.code.trim() : '';
+      if (!challengeId || !code) {
+        return res.status(400).json({
+          ok: false,
+          code: 'INVALID_REQUEST',
+          error: 'Recovery challenge ID and 6-digit verification code are required.',
+        });
+      }
+
+      const verified = await verifyChallengeCode({
+        challengeId,
+        code,
+        expectedPurpose: 'pin_recovery',
+        expectedUserId: authUser.id,
       });
-    }
 
-    const verified = await verifyChallengeCode({
-      challengeId,
-      code,
-      expectedPurpose: 'pin_recovery',
-      expectedUserId: authUser.id,
-    });
+      if (verified.ok === false) {
+        return res.status(verified.status).json({
+          ok: false,
+          code: verified.code,
+          attemptsRemaining: verified.attemptsRemaining,
+          error: verified.error,
+        });
+      }
 
-    if (verified.ok === false) {
-      return res.status(verified.status).json({
-        ok: false,
-        code: verified.code,
-        attemptsRemaining: verified.attemptsRemaining,
-        error: verified.error,
+      const current = await getSecurityRecord(authUser.id);
+      const nowMs = getNowMs();
+      const recoveryToken = signRecoveryToken(
+        {
+          typ: 'pin_recovery',
+          cid: verified.challenge.id,
+          uid: authUser.id,
+          ver: Number(current.app_pin_version) || 1,
+          exp: nowMs + 10 * 60 * 1000,
+        },
+        deps.signingKey
+      );
+
+      return res.json({
+        ok: true,
+        recoveryToken,
+        expiresAt: new Date(nowMs + 10 * 60 * 1000).toISOString(),
       });
+    } catch (err) {
+      const message = redactSensitiveTokens(
+        err instanceof Error ? err.message : 'Unable to verify recovery code.'
+      );
+      console.error('[SmartBitz Security Route]', { route: '/api/auth/pin-recovery/verify', message });
+      return res.status(500).json({ ok: false, error: message });
     }
-
-    const current = await getSecurityRecord(authUser.id);
-    const nowMs = getNowMs();
-    const recoveryToken = signRecoveryToken(
-      {
-        typ: 'pin_recovery',
-        cid: verified.challenge.id,
-        uid: authUser.id,
-        ver: Number(current.app_pin_version) || 1,
-        exp: nowMs + 10 * 60 * 1000,
-      },
-      deps.signingKey
-    );
-
-    return res.json({
-      ok: true,
-      recoveryToken,
-      expiresAt: new Date(nowMs + 10 * 60 * 1000).toISOString(),
-    });
   });
 
   app.post('/api/auth/pin-recovery/complete', async (req: Request, res: Response) => {
-    const authUser = await deps.authenticateReq(req);
-    if (!authUser) {
-      return res.status(401).json({ ok: false, error: 'Authentication required.' });
-    }
-    const recoveryToken =
-      typeof req.body?.recoveryToken === 'string' ? req.body.recoveryToken.trim() : '';
-    const newPin = typeof req.body?.newPin === 'string' ? req.body.newPin.trim() : '';
-    const confirmPin =
-      typeof req.body?.confirmPin === 'string' ? req.body.confirmPin.trim() : '';
+    try {
+      const authUser = await deps.authenticateReq(req);
+      if (!authUser) {
+        return res.status(401).json({ ok: false, error: 'Authentication required.' });
+      }
+      const recoveryToken =
+        typeof req.body?.recoveryToken === 'string' ? req.body.recoveryToken.trim() : '';
+      const newPin = typeof req.body?.newPin === 'string' ? req.body.newPin.trim() : '';
+      const confirmPin =
+        typeof req.body?.confirmPin === 'string' ? req.body.confirmPin.trim() : '';
 
-    if (!recoveryToken) {
-      return res.status(400).json({
-        ok: false,
-        code: 'RECOVERY_TOKEN_REQUIRED',
-        error: 'Email recovery verification is required before resetting your App PIN.',
+      if (!recoveryToken) {
+        return res.status(400).json({
+          ok: false,
+          code: 'RECOVERY_TOKEN_REQUIRED',
+          error: 'Email recovery verification is required before resetting your App PIN.',
+        });
+      }
+      if (!isValidAppPinFormat(newPin)) {
+        return res.status(400).json({
+          ok: false,
+          code: 'INVALID_APP_PIN_FORMAT',
+          error: 'New App PIN must be 4 to 6 numeric digits.',
+        });
+      }
+      if (confirmPin && newPin !== confirmPin) {
+        return res.status(400).json({
+          ok: false,
+          code: 'PIN_MISMATCH',
+          error: 'New App PIN and confirmation PIN do not match.',
+        });
+      }
+
+      const nowMs = getNowMs();
+      const payload = verifyRecoveryToken(recoveryToken, deps.signingKey, nowMs);
+      if (!payload || payload.uid !== authUser.id || mem.usedRecoveryChallengeIds.has(payload.cid)) {
+        return res.status(400).json({
+          ok: false,
+          code: 'RECOVERY_TOKEN_INVALID',
+          error: 'Recovery verification has expired or was already used. Please request a new code.',
+        });
+      }
+
+      const current = await getSecurityRecord(authUser.id);
+      if ((Number(current.app_pin_version) || 1) !== payload.ver) {
+        return res.status(400).json({
+          ok: false,
+          code: 'RECOVERY_TOKEN_SUPERSEDED',
+          error: 'App PIN was already updated. Please request a new recovery code if needed.',
+        });
+      }
+
+      mem.usedRecoveryChallengeIds.add(payload.cid);
+      const newHash = await hashAppPinAsync(newPin);
+      const nowIso = new Date(nowMs).toISOString();
+      const updated = await saveSecurityRecord({
+        ...current,
+        app_pin_enabled: true,
+        app_pin_hash: newHash,
+        app_pin_version: (Number(current.app_pin_version) || 1) + 1,
+        app_pin_updated_at: nowIso,
+        failed_pin_attempts: 0,
+        pin_locked_until: null,
+        last_security_verified_at: nowIso,
       });
-    }
-    if (!isValidAppPinFormat(newPin)) {
-      return res.status(400).json({
-        ok: false,
-        code: 'INVALID_APP_PIN_FORMAT',
-        error: 'New App PIN must be 4 to 6 numeric digits.',
+
+      await recordAudit(authUser.id, 'pin_recovery_completed', {
+        appPinVersion: updated.app_pin_version,
+        emailMasked: maskEmailAddress(authUser.email),
       });
-    }
-    if (confirmPin && newPin !== confirmPin) {
-      return res.status(400).json({
-        ok: false,
-        code: 'PIN_MISMATCH',
-        error: 'New App PIN and confirmation PIN do not match.',
+
+      return res.json({
+        ok: true,
+        settings: toSafeSummary(updated, getEmailProviderOk()),
       });
+    } catch (err) {
+      const message = redactSensitiveTokens(
+        err instanceof Error ? err.message : 'Unable to complete App PIN recovery reset.'
+      );
+      console.error('[SmartBitz Security Route]', { route: '/api/auth/pin-recovery/complete', message });
+      return res.status(500).json({ ok: false, error: message });
     }
-
-    const nowMs = getNowMs();
-    const payload = verifyRecoveryToken(recoveryToken, deps.signingKey, nowMs);
-    if (!payload || payload.uid !== authUser.id || mem.usedRecoveryChallengeIds.has(payload.cid)) {
-      return res.status(400).json({
-        ok: false,
-        code: 'RECOVERY_TOKEN_INVALID',
-        error: 'Recovery verification has expired or was already used. Please request a new code.',
-      });
-    }
-
-    const current = await getSecurityRecord(authUser.id);
-    if ((Number(current.app_pin_version) || 1) !== payload.ver) {
-      return res.status(400).json({
-        ok: false,
-        code: 'RECOVERY_TOKEN_SUPERSEDED',
-        error: 'App PIN was already updated. Please request a new recovery code if needed.',
-      });
-    }
-
-    mem.usedRecoveryChallengeIds.add(payload.cid);
-    const newHash = await hashAppPinAsync(newPin);
-    const nowIso = new Date(nowMs).toISOString();
-    const updated = await saveSecurityRecord({
-      ...current,
-      app_pin_enabled: true,
-      app_pin_hash: newHash,
-      app_pin_version: (Number(current.app_pin_version) || 1) + 1,
-      app_pin_updated_at: nowIso,
-      failed_pin_attempts: 0,
-      pin_locked_until: null,
-      last_security_verified_at: nowIso,
-    });
-
-    await recordAudit(authUser.id, 'pin_recovery_completed', {
-      appPinVersion: updated.app_pin_version,
-      emailMasked: maskEmailAddress(authUser.email),
-    });
-
-    return res.json({
-      ok: true,
-      settings: toSafeSummary(updated, emailProviderOk),
-    });
   });
 }

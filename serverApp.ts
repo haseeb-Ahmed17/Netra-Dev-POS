@@ -847,6 +847,7 @@ export interface CreatePosExpressAppOptions {
   securityEmailSenderOverride?: SecurityEmailSenderFn;
   securityPasswordVerifierOverride?: PasswordVerifierFn;
   securityNowMsOverride?: () => number;
+  securityEmailFetchOverride?: typeof fetch;
 }
 
 export function createPosExpressApp(options?: CreatePosExpressAppOptions) {
@@ -2417,6 +2418,7 @@ export function createPosExpressApp(options?: CreatePosExpressAppOptions) {
     emailSenderOverride: options?.securityEmailSenderOverride,
     passwordVerifierOverride: options?.securityPasswordVerifierOverride,
     nowMs: options?.securityNowMsOverride,
+    emailFetchOverride: options?.securityEmailFetchOverride,
     authenticateReq,
   });
 

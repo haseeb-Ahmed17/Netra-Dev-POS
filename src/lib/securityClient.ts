@@ -380,7 +380,8 @@ export async function request2FaSettingsChallenge(
     error?: string;
   };
   if (!res.ok || !json.ok || !json.challenge) {
-    throw new Error(json.error || 'Unable to send 2FA verification email.');
+    const statusHint = !res.ok && !json.error ? ` (HTTP ${res.status})` : '';
+    throw new Error(json.error || `Unable to send 2FA verification email${statusHint}.`);
   }
   return json.challenge;
 }
@@ -398,7 +399,8 @@ export async function resend2FaSettingsChallenge(
     error?: string;
   };
   if (!res.ok || !json.ok || !json.challenge) {
-    throw new Error(json.error || 'Unable to resend verification code.');
+    const statusHint = !res.ok && !json.error ? ` (HTTP ${res.status})` : '';
+    throw new Error(json.error || `Unable to resend verification code${statusHint}.`);
   }
   return json.challenge;
 }

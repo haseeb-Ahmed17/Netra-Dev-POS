@@ -6,7 +6,11 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { createPosExpressApp } from '../serverApp';
-import { SecurityAuthMemoryStore } from '../serverSecurityAuth';
+import {
+  SecurityAuthMemoryStore,
+  parseSenderEmailHeader,
+  resolveSecurityAuthConfig,
+} from '../serverSecurityAuth';
 import {
   hashAppPinAsync,
   hashPinAsync,
@@ -22,6 +26,7 @@ import {
   isAppPinUnlockedForSession,
   loadAppPinState,
   markAppPinUnlockedForSession,
+  request2FaSettingsChallenge,
   saveAppPinState,
   syncLocalAppPinStateFromServerSummary,
   verifyAppPinUnlock,
@@ -982,6 +987,254 @@ async function runTests(): Promise<void> {
     }
   } finally {
     await new Promise<void>((resolve) => saServer.close(() => resolve()));
+  }
+
+  // -------------------------------------------------------------------------
+  // 6. Resend Email Delivery Request, Response Parsing, Env Sanitization &
+  //    Safe Server-Side Logging (Never Exposing API Keys, Passwords or OTPs)
+  // -------------------------------------------------------------------------
+  const sanitizedCfg = resolveSecurityAuthConfig({
+    resendApiKey: '  "Bearer re_secret_test_key_999"  ',
+    emailFrom: ' "SmartBitz POS <security@smartbitz.pk>" ',
+  });
+  assertEqual(
+    sanitizedCfg.resendApiKey,
+    're_secret_test_key_999',
+    'resolveSecurityAuthConfig strips accidental outer quotes and Bearer prefix from RESEND_API_KEY'
+  );
+  assertEqual(
+    sanitizedCfg.emailFrom,
+    'SmartBitz POS <security@smartbitz.pk>',
+    'resolveSecurityAuthConfig strips accidental outer quotes from AUTH_EMAIL_FROM'
+  );
+
+  const quotedDisplaySender = parseSenderEmailHeader('"SmartBitz POS" <security@smartbitz.pk>');
+  assert(quotedDisplaySender.valid, 'Preserves RFC 5322 quoted display name format');
+  assertEqual(quotedDisplaySender.address, 'security@smartbitz.pk', 'Extracts sender address cleanly');
+
+  const placeholderSender = parseSenderEmailHeader('SmartBitz POS <security@yourdomain.com>');
+  assert(placeholderSender.isPlaceholderDomain, 'Detects unedited .env.example placeholder domain');
+
+  const resendRequests: Array<{ url: string; auth: string | null; body: Record<string, unknown> }> = [];
+  let resendBehavior: 'ok' | 'forbidden_json' | 'network_error' = 'ok';
+  const capturedLogs: string[] = [];
+  const origConsoleError = console.error;
+  const origConsoleInfo = console.info;
+
+  const resendApp = createPosExpressApp({
+    securityStoreOverride: new SecurityAuthMemoryStore(),
+    securityEnvOverride: {
+      resendApiKey: '"re_live_mock_secret_key_12345"',
+      emailFrom: '"SmartBitz POS <security@smartbitz.pk>"',
+      rateLimitMaxPerWindow: 20,
+    },
+    securityPasswordVerifierOverride: async (email, password) => {
+      if (email === superAdminUser.email && password === superAdminPw) {
+        return {
+          ok: true,
+          user: {
+            id: superAdminUser.id,
+            email: superAdminUser.email,
+            shopName: superAdminUser.shopName,
+            emailConfirmed: true,
+          },
+          session: {
+            access_token: 'sa-tok',
+            refresh_token: 'sa-ref',
+          },
+        };
+      }
+      return { ok: false, status: 401, error: 'Invalid email or password.' };
+    },
+    authenticateOverride: async (req) =>
+      req.header('authorization') === `Bearer ${superAdminUser.jwt}` ? superAdminUser : null,
+    securityEmailFetchOverride: (async (url, init) => {
+      const headers = new Headers(init?.headers);
+      const parsedPayload = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+      resendRequests.push({
+        url: String(url),
+        auth: headers.get('Authorization'),
+        body: parsedPayload,
+      });
+      if (resendBehavior === 'network_error') {
+        throw new Error('connect ETIMEDOUT api.resend.com Bearer re_live_mock_secret_key_12345');
+      }
+      if (resendBehavior === 'forbidden_json') {
+        return new Response(
+          JSON.stringify({
+            statusCode: 403,
+            name: 'validation_error',
+            message:
+              'You can only send testing emails to your own email address. Please verify a domain at resend.com/domains.',
+          }),
+          { status: 403, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response(JSON.stringify({ id: 'resend-msg-abc-123' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }) as typeof fetch,
+  });
+
+  const resendServer = http.createServer(resendApp);
+  await new Promise<void>((resolve) => resendServer.listen(0, '127.0.0.1', resolve));
+  const resendAddr = resendServer.address();
+  if (!resendAddr || typeof resendAddr === 'string') {
+    throw new Error('Failed to start Resend delivery test server');
+  }
+  const resendBaseUrl = `http://127.0.0.1:${resendAddr.port}`;
+
+  try {
+    console.error = (...args: unknown[]) => {
+      capturedLogs.push(args.map((a) => (typeof a === 'string' ? a : JSON.stringify(a))).join(' '));
+    };
+    console.info = (...args: unknown[]) => {
+      capturedLogs.push(args.map((a) => (typeof a === 'string' ? a : JSON.stringify(a))).join(' '));
+    };
+
+    const saHeaders = { Authorization: `Bearer ${superAdminUser.jwt}` };
+
+    // 1) Successful Resend delivery with sanitized key & from header
+    resendBehavior = 'ok';
+    const resendOk = await requestJson(
+      resendBaseUrl,
+      'POST',
+      '/api/security/2fa/challenge',
+      { action: 'enable', currentPassword: superAdminPw },
+      saHeaders
+    );
+    assertEqual(resendOk.status, 200, 'Resend 200 OK succeeds');
+    assertEqual(resendRequests.length, 1, 'Called Resend once');
+    assertEqual(resendRequests[0]!.url, 'https://api.resend.com/emails', 'Targets Resend /emails endpoint');
+    assertEqual(
+      resendRequests[0]!.auth,
+      'Bearer re_live_mock_secret_key_12345',
+      'Stripped surrounding quotes from Authorization Bearer token'
+    );
+    assertEqual(
+      resendRequests[0]!.body.from,
+      'SmartBitz POS <security@smartbitz.pk>',
+      'Stripped surrounding quotes from from header'
+    );
+    const sentHtml = String(resendRequests[0]!.body.html || '');
+    const sentOtpMatch = />\s*(\d{6})\s*</.exec(sentHtml);
+    assert(Boolean(sentOtpMatch?.[1]), 'Resend email HTML includes 6-digit OTP');
+    const sentOtp = sentOtpMatch![1];
+
+    // 2) Resend 403 JSON validation_error surfaces full Resend message cleanly (no truncated JSON)
+    resendBehavior = 'forbidden_json';
+    const resendForbidden = await requestJson(
+      resendBaseUrl,
+      'POST',
+      '/api/security/2fa/challenge',
+      { action: 'enable', currentPassword: superAdminPw },
+      saHeaders
+    );
+    assertEqual(resendForbidden.status, 502, 'Resend 403 maps to 502 delivery failure');
+    assertEqual(resendForbidden.json.code, 'EMAIL_DELIVERY_FAILED', 'Returns EMAIL_DELIVERY_FAILED');
+    assert(
+      String(resendForbidden.json.error).includes('Please verify a domain at resend.com/domains') &&
+        !String(resendForbidden.json.error).includes('{"statusCode"'),
+      'Parses Resend JSON error message cleanly without raw JSON truncation'
+    );
+
+    // 3) Network error redacts any accidental API key token in logs & error output
+    resendBehavior = 'network_error';
+    const resendNetErr = await requestJson(
+      resendBaseUrl,
+      'POST',
+      '/api/security/2fa/challenge',
+      { action: 'enable', currentPassword: superAdminPw },
+      saHeaders
+    );
+    assertEqual(resendNetErr.status, 502, 'Resend network failure returns 502 JSON');
+    assert(
+      !String(resendNetErr.json.error).includes('re_live_mock_secret_key_12345'),
+      'Returned error never leaks Resend API key'
+    );
+
+    // Verify safe logging: errors logged, zero secrets/passwords/OTPs in logs
+    const combinedLogs = capturedLogs.join('\n');
+    assert(combinedLogs.includes('resend_api_rejected'), 'Server logs Resend rejection stage');
+    assert(combinedLogs.includes('resend_network_error'), 'Server logs Resend network error stage');
+    assert(!combinedLogs.includes('re_live_mock_secret_key_12345'), 'Logs NEVER expose RESEND_API_KEY');
+    assert(!combinedLogs.includes(superAdminPw), 'Logs NEVER expose account password');
+    assert(!combinedLogs.includes(sentOtp), 'Logs NEVER expose 6-digit OTP');
+  } finally {
+    console.error = origConsoleError;
+    console.info = origConsoleInfo;
+    await new Promise<void>((resolve) => resendServer.close(() => resolve()));
+  }
+
+  // 4) Placeholder/invalid AUTH_EMAIL_FROM is rejected cleanly before external fetch
+  let placeholderFetchCalled = false;
+  const badFromApp = createPosExpressApp({
+    securityStoreOverride: new SecurityAuthMemoryStore(),
+    securityEnvOverride: {
+      resendApiKey: 're_valid_test_key',
+      emailFrom: 'SmartBitz POS <security@yourdomain.com>',
+    },
+    securityPasswordVerifierOverride: async () => ({
+      ok: true,
+      user: {
+        id: superAdminUser.id,
+        email: superAdminUser.email,
+        shopName: superAdminUser.shopName,
+        emailConfirmed: true,
+      },
+      session: { access_token: 'tok', refresh_token: 'ref' },
+    }),
+    authenticateOverride: async () => superAdminUser,
+    securityEmailFetchOverride: (async () => {
+      placeholderFetchCalled = true;
+      return new Response('{}', { status: 200 });
+    }) as typeof fetch,
+  });
+  const badFromServer = http.createServer(badFromApp);
+  await new Promise<void>((resolve) => badFromServer.listen(0, '127.0.0.1', resolve));
+  const badFromAddr = badFromServer.address();
+  if (!badFromAddr || typeof badFromAddr === 'string') {
+    throw new Error('Failed to start invalid-sender test server');
+  }
+  const origErr2 = console.error;
+  try {
+    console.error = () => {};
+    const badFromRes = await requestJson(
+      `http://127.0.0.1:${badFromAddr.port}`,
+      'POST',
+      '/api/security/2fa/challenge',
+      { action: 'enable', currentPassword: superAdminPw },
+      { Authorization: `Bearer ${superAdminUser.jwt}` }
+    );
+    assertEqual(badFromRes.status, 502, 'Invalid placeholder sender returns 502');
+    assertEqual(badFromRes.json.code, 'INVALID_EMAIL_SENDER', 'Returns INVALID_EMAIL_SENDER');
+    assert(!placeholderFetchCalled, 'Invalid sender must not call Resend API');
+  } finally {
+    console.error = origErr2;
+    await new Promise<void>((resolve) => badFromServer.close(() => resolve()));
+  }
+
+  // 5) Client request2FaSettingsChallenge surfaces HTTP status on non-JSON gateway responses
+  const origFetch2 = globalThis.fetch;
+  try {
+    globalThis.fetch = (async () =>
+      new Response('<html>Bad Gateway</html>', {
+        status: 502,
+        headers: { 'Content-Type': 'text/html' },
+      })) as typeof fetch;
+    let caughtMsg = '';
+    try {
+      await request2FaSettingsChallenge('enable', superAdminPw);
+    } catch (e) {
+      caughtMsg = e instanceof Error ? e.message : String(e);
+    }
+    assert(
+      caughtMsg.includes('HTTP 502'),
+      'Client surfaces HTTP status hint when proxy/server returns non-JSON error page'
+    );
+  } finally {
+    globalThis.fetch = origFetch2;
   }
 
   console.log('ALL SECURITY 2FA + APP PIN + FORGOT PIN TESTS PASSED');
