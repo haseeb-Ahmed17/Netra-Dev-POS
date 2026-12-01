@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
@@ -68,27 +68,70 @@ export function AccountSecuritySettingsSection({
   const [confirmPinInput, setConfirmPinInput] = useState('');
   const [pinBusy, setPinBusy] = useState(false);
 
+  const onSecurityUpdatedRef = useRef(onSecurityUpdated);
+  onSecurityUpdatedRef.current = onSecurityUpdated;
+  const activeRequestIdRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
   const loadSettings = useCallback(async () => {
+    const requestId = ++activeRequestIdRef.current;
     setLoading(true);
-    const res = await fetchAccountSecuritySettings(userId);
-    if (res.ok && res.summary) {
-      setSummary(res.summary);
-      onSecurityUpdated?.(res.summary);
-    } else if (res.localState) {
-      setSummary((prev) => ({
-        ...prev,
-        appPinEnabled: res.localState!.appPinEnabled,
-        appPinVersion: res.localState!.appPinVersion,
-        failedPinAttempts: res.localState!.failedAttempts,
-        lastSecurityVerifiedAt: res.localState!.lastSecurityVerifiedAt,
-      }));
+    try {
+      const res = await fetchAccountSecuritySettings(userId);
+      if (!mountedRef.current || activeRequestIdRef.current !== requestId) {
+        return;
+      }
+      if (res.ok && res.summary) {
+        setSummary(res.summary);
+        setErrorMsg(null);
+        onSecurityUpdatedRef.current?.(res.summary);
+      } else {
+        if (res.localState) {
+          setSummary((prev) => ({
+            ...prev,
+            appPinEnabled: res.localState!.appPinEnabled,
+            appPinVersion: res.localState!.appPinVersion,
+            failedPinAttempts: res.localState!.failedAttempts,
+            lastSecurityVerifiedAt: res.localState!.lastSecurityVerifiedAt,
+          }));
+        }
+        if (!res.offline && res.error) {
+          setErrorMsg(res.error);
+        }
+      }
+    } catch (err) {
+      if (mountedRef.current && activeRequestIdRef.current === requestId) {
+        setErrorMsg(
+          err instanceof Error ? err.message : 'Unable to load account security settings.'
+        );
+      }
+    } finally {
+      if (mountedRef.current && activeRequestIdRef.current === requestId) {
+        setLoading(false);
+      }
     }
-    setLoading(false);
-  }, [userId, onSecurityUpdated]);
+  }, [userId]);
+
+  const prevOfflineRef = useRef(isOffline);
 
   useEffect(() => {
     void loadSettings();
   }, [loadSettings]);
+
+  useEffect(() => {
+    const wasOffline = prevOfflineRef.current;
+    prevOfflineRef.current = isOffline;
+    if (wasOffline && !isOffline) {
+      void loadSettings();
+    }
+  }, [isOffline, loadSettings]);
 
   useEffect(() => {
     if (!twoFaChallenge) {
@@ -165,7 +208,7 @@ export function AccountSecuritySettingsSection({
         twoFaOtp.trim()
       );
       setSummary(updated);
-      onSecurityUpdated?.(updated);
+      onSecurityUpdatedRef.current?.(updated);
       setTwoFaMode('idle');
       setTwoFaChallenge(null);
       setTwoFaOtp('');
@@ -205,7 +248,7 @@ export function AccountSecuritySettingsSection({
         currentPassword: summary.appPinEnabled && !currentPinInput.trim() ? currentPasswordForPin : undefined,
       });
       setSummary(res.summary);
-      onSecurityUpdated?.(res.summary);
+      onSecurityUpdatedRef.current?.(res.summary);
       setPinMode('idle');
       setCurrentPinInput('');
       setCurrentPasswordForPin('');
@@ -232,7 +275,7 @@ export function AccountSecuritySettingsSection({
         currentPassword: currentPasswordForPin || undefined,
       });
       setSummary(updated);
-      onSecurityUpdated?.(updated);
+      onSecurityUpdatedRef.current?.(updated);
       setPinMode('idle');
       setCurrentPinInput('');
       setCurrentPasswordForPin('');
@@ -258,6 +301,12 @@ export function AccountSecuritySettingsSection({
         </div>
 
         <div className="flex items-center gap-3 text-xs text-slate-500 tabular-nums">
+          {loading && (
+            <span className="inline-flex items-center gap-1.5 text-slate-500">
+              <RefreshCw className="w-3.5 h-3.5 animate-spin shrink-0" aria-hidden="true" />
+              <span>{t.loadingWorkspace}</span>
+            </span>
+          )}
           {summary.lastSecurityVerifiedAt && (
             <span>
               {t.secLastVerifiedLabel}:{' '}
@@ -282,10 +331,21 @@ export function AccountSecuritySettingsSection({
       {errorMsg && (
         <div
           role="alert"
-          className="flex items-center gap-2.5 px-4 py-3 text-xs font-medium text-red-800 bg-red-50 border border-red-200 rounded-lg"
+          className="flex items-center justify-between gap-3 px-4 py-3 text-xs font-medium text-red-800 bg-red-50 border border-red-200 rounded-lg"
         >
-          <AlertCircle className="w-4 h-4 text-red-700 shrink-0" aria-hidden="true" />
-          <span>{errorMsg}</span>
+          <div className="flex items-center gap-2.5">
+            <AlertCircle className="w-4 h-4 text-red-700 shrink-0" aria-hidden="true" />
+            <span>{errorMsg}</span>
+          </div>
+          <button
+            type="button"
+            disabled={loading || isOffline}
+            onClick={() => void loadSettings()}
+            className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-red-900 bg-white hover:bg-red-100 border border-red-200 disabled:opacity-50 rounded cursor-pointer shrink-0"
+          >
+            <RefreshCw className={`w-3 h-3 ${loading ? 'animate-spin' : ''}`} aria-hidden="true" />
+            <span>{t.retryBtn}</span>
+          </button>
         </div>
       )}
 

@@ -44,7 +44,9 @@ export const supabase: SupabaseClient | null = isSupabaseConfigured
     })
   : null;
 
-export async function getAuthenticatedRequestHeaders(): Promise<Record<string, string>> {
+export async function getAuthenticatedRequestHeaders(
+  forceRefresh = false
+): Promise<Record<string, string>> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
   };
@@ -52,11 +54,32 @@ export async function getAuthenticatedRequestHeaders(): Promise<Record<string, s
     headers['x-staff-session'] = activeStaffSessionToken;
   }
   if (supabase) {
+    const canAttemptRefresh =
+      typeof navigator === 'undefined' || navigator.onLine !== false;
     try {
+      if (forceRefresh && canAttemptRefresh) {
+        const { data: refreshed } = await supabase.auth.refreshSession();
+        if (refreshed.session?.access_token) {
+          headers.Authorization = `Bearer ${refreshed.session.access_token}`;
+          return headers;
+        }
+      }
       const { data } = await supabase.auth.getSession();
-      const token = data.session?.access_token;
-      if (token) {
-        headers.Authorization = `Bearer ${token}`;
+      const session = data.session;
+      if (session?.access_token) {
+        const expiresAtMs = (session.expires_at ?? 0) * 1000;
+        if (
+          canAttemptRefresh &&
+          expiresAtMs > 0 &&
+          expiresAtMs <= Date.now() + 60_000
+        ) {
+          const { data: refreshed } = await supabase.auth.refreshSession();
+          headers.Authorization = `Bearer ${
+            refreshed.session?.access_token ?? session.access_token
+          }`;
+        } else {
+          headers.Authorization = `Bearer ${session.access_token}`;
+        }
       }
     } catch {
       // ignore session lookup failure when offline

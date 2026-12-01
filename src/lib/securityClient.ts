@@ -176,6 +176,26 @@ export async function syncLocalAppPinStateFromServerSummary(
   return next;
 }
 
+async function fetchAuthenticatedSecurityApi(
+  path: string,
+  init: Omit<RequestInit, 'headers'>
+): Promise<Response> {
+  const headers = await getAuthenticatedRequestHeaders(false);
+  const url = resolveApiUrl(path);
+  let res = await fetch(url, { ...init, headers });
+  if (
+    res.status === 401 &&
+    supabase &&
+    (typeof navigator === 'undefined' || navigator.onLine !== false)
+  ) {
+    const refreshedHeaders = await getAuthenticatedRequestHeaders(true);
+    if (refreshedHeaders.Authorization && refreshedHeaders.Authorization !== headers.Authorization) {
+      res = await fetch(url, { ...init, headers: refreshedHeaders });
+    }
+  }
+  return res;
+}
+
 export async function fetchAccountSecuritySettings(
   userId: string
 ): Promise<{
@@ -195,10 +215,8 @@ export async function fetchAccountSecuritySettings(
   }
 
   try {
-    const headers = await getAuthenticatedRequestHeaders();
-    const res = await fetch(resolveApiUrl('/api/security/settings'), {
+    const res = await fetchAuthenticatedSecurityApi('/api/security/settings', {
       method: 'GET',
-      headers,
     });
     const json = (await res.json().catch(() => ({}))) as {
       ok?: boolean;
@@ -208,8 +226,13 @@ export async function fetchAccountSecuritySettings(
     if (!res.ok || !json.ok || !json.settings) {
       return {
         ok: false,
+        offline: false,
         localState,
-        error: json.error || 'Unable to load account security settings.',
+        error:
+          json.error ||
+          (res.status === 401
+            ? 'Your session expired. Please sign in again to manage Account Security.'
+            : 'Unable to load account security settings.'),
       };
     }
     const synced = await syncLocalAppPinStateFromServerSummary(userId, json.settings);
@@ -347,10 +370,8 @@ export async function request2FaSettingsChallenge(
   action: 'enable' | 'disable',
   currentPassword: string
 ): Promise<PendingEmail2FaChallenge> {
-  const headers = await getAuthenticatedRequestHeaders();
-  const res = await fetch(resolveApiUrl('/api/security/2fa/challenge'), {
+  const res = await fetchAuthenticatedSecurityApi('/api/security/2fa/challenge', {
     method: 'POST',
-    headers,
     body: JSON.stringify({ action, currentPassword }),
   });
   const json = (await res.json().catch(() => ({}))) as {
@@ -367,10 +388,8 @@ export async function request2FaSettingsChallenge(
 export async function resend2FaSettingsChallenge(
   challengeId: string
 ): Promise<PendingEmail2FaChallenge> {
-  const headers = await getAuthenticatedRequestHeaders();
-  const res = await fetch(resolveApiUrl('/api/security/2fa/challenge-resend'), {
+  const res = await fetchAuthenticatedSecurityApi('/api/security/2fa/challenge-resend', {
     method: 'POST',
-    headers,
     body: JSON.stringify({ challengeId }),
   });
   const json = (await res.json().catch(() => ({}))) as {
@@ -389,10 +408,8 @@ export async function confirm2FaToggle(
   challengeId: string,
   code: string
 ): Promise<AccountSecuritySettingsSummary> {
-  const headers = await getAuthenticatedRequestHeaders();
-  const res = await fetch(resolveApiUrl('/api/security/2fa/toggle'), {
+  const res = await fetchAuthenticatedSecurityApi('/api/security/2fa/toggle', {
     method: 'POST',
-    headers,
     body: JSON.stringify({ action, challengeId, code: code.trim() }),
   });
   const json = (await res.json().catch(() => ({}))) as {
@@ -417,10 +434,8 @@ export async function setOrChangeAppPin(params: {
     throw new Error('App PIN must be 4 to 6 numeric digits.');
   }
 
-  const headers = await getAuthenticatedRequestHeaders();
-  const res = await fetch(resolveApiUrl('/api/security/app-pin/set'), {
+  const res = await fetchAuthenticatedSecurityApi('/api/security/app-pin/set', {
     method: 'POST',
-    headers,
     body: JSON.stringify({
       newPin: cleanPin,
       currentPin: params.currentPin?.trim() || undefined,
@@ -457,10 +472,8 @@ export async function disableAppPin(params: {
   currentPin?: string;
   currentPassword?: string;
 }): Promise<AccountSecuritySettingsSummary> {
-  const headers = await getAuthenticatedRequestHeaders();
-  const res = await fetch(resolveApiUrl('/api/security/app-pin/disable'), {
+  const res = await fetchAuthenticatedSecurityApi('/api/security/app-pin/disable', {
     method: 'POST',
-    headers,
     body: JSON.stringify({
       currentPin: params.currentPin?.trim() || undefined,
       currentPassword: params.currentPassword || undefined,

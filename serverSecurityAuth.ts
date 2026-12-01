@@ -1143,149 +1143,177 @@ export function registerSecurityAuthRoutes(app: Express, deps: SecurityRouteDeps
   // =========================================================================
 
   app.get('/api/security/settings', async (req: Request, res: Response) => {
-    const user = await deps.authenticateReq(req);
-    if (!user) {
-      return res.status(401).json({ ok: false, error: 'Authentication required.' });
+    try {
+      const user = await deps.authenticateReq(req);
+      if (!user) {
+        return res.status(401).json({ ok: false, error: 'Authentication required.' });
+      }
+      const row = await getSecurityRecord(user.id);
+      return res.json({
+        ok: true,
+        settings: toSafeSummary(row, emailProviderOk),
+      });
+    } catch (err) {
+      return res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to load account security settings.',
+      });
     }
-    const row = await getSecurityRecord(user.id);
-    return res.json({
-      ok: true,
-      settings: toSafeSummary(row, emailProviderOk),
-    });
   });
 
   app.post('/api/security/2fa/challenge', async (req: Request, res: Response) => {
-    const user = await deps.authenticateReq(req);
-    if (!user) {
-      return res.status(401).json({ ok: false, error: 'Authentication required.' });
-    }
-    const action = req.body?.action === 'disable' ? 'disable' : req.body?.action === 'enable' ? 'enable' : null;
-    const currentPassword =
-      typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : '';
-    if (!action || !currentPassword) {
-      return res.status(400).json({
-        ok: false,
-        code: 'REAUTH_REQUIRED',
-        error: 'Action and current account password are required.',
-      });
-    }
-    if (!user.email) {
-      return res.status(400).json({
-        ok: false,
-        code: 'EMAIL_MISSING',
-        error: 'A verified account email is required for Email 2FA.',
-      });
-    }
+    try {
+      const user = await deps.authenticateReq(req);
+      if (!user) {
+        return res.status(401).json({ ok: false, error: 'Authentication required.' });
+      }
+      const action = req.body?.action === 'disable' ? 'disable' : req.body?.action === 'enable' ? 'enable' : null;
+      const currentPassword =
+        typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : '';
+      if (!action || !currentPassword) {
+        return res.status(400).json({
+          ok: false,
+          code: 'REAUTH_REQUIRED',
+          error: 'Action and current account password are required.',
+        });
+      }
+      if (!user.email) {
+        return res.status(400).json({
+          ok: false,
+          code: 'EMAIL_MISSING',
+          error: 'A verified account email is required for Email 2FA.',
+        });
+      }
 
-    const authCheck = await verifyPassword(user.email, currentPassword);
-    if (!authCheck.ok || authCheck.user?.id !== user.id) {
-      return res.status(401).json({
+      const authCheck = await verifyPassword(user.email, currentPassword);
+      if (!authCheck.ok || authCheck.user?.id !== user.id) {
+        return res.status(401).json({
+          ok: false,
+          code: 'INVALID_PASSWORD',
+          error: 'Current account password is incorrect.',
+        });
+      }
+
+      const purpose: EmailOtpPurpose = action === 'enable' ? 'enable_2fa' : 'disable_2fa';
+      const challengeRes = await createAndSendChallenge({
+        userId: user.id,
+        email: user.email,
+        purpose,
+      });
+      if (challengeRes.ok === false) {
+        return res.status(challengeRes.status).json({
+          ok: false,
+          code: challengeRes.code,
+          retryAfterSeconds: challengeRes.retryAfterSeconds,
+          error: challengeRes.error,
+        });
+      }
+
+      return res.json({
+        ok: true,
+        challenge: challengeRes.challenge,
+      });
+    } catch (err) {
+      return res.status(500).json({
         ok: false,
-        code: 'INVALID_PASSWORD',
-        error: 'Current account password is incorrect.',
+        error: err instanceof Error ? err.message : 'Unable to send 2FA verification email.',
       });
     }
-
-    const purpose: EmailOtpPurpose = action === 'enable' ? 'enable_2fa' : 'disable_2fa';
-    const challengeRes = await createAndSendChallenge({
-      userId: user.id,
-      email: user.email,
-      purpose,
-    });
-    if (challengeRes.ok === false) {
-      return res.status(challengeRes.status).json({
-        ok: false,
-        code: challengeRes.code,
-        retryAfterSeconds: challengeRes.retryAfterSeconds,
-        error: challengeRes.error,
-      });
-    }
-
-    return res.json({
-      ok: true,
-      challenge: challengeRes.challenge,
-    });
   });
 
   app.post('/api/security/2fa/challenge-resend', async (req: Request, res: Response) => {
-    const user = await deps.authenticateReq(req);
-    if (!user) {
-      return res.status(401).json({ ok: false, error: 'Authentication required.' });
-    }
-    const challengeId =
-      typeof req.body?.challengeId === 'string' ? req.body.challengeId.trim() : '';
-    if (!challengeId) {
-      return res.status(400).json({ ok: false, error: 'Challenge ID is required.' });
-    }
-    const resent = await resendExistingChallenge({
-      challengeId,
-      expectedUserId: user.id,
-    });
-    if (resent.ok === false) {
-      return res.status(resent.status).json({
+    try {
+      const user = await deps.authenticateReq(req);
+      if (!user) {
+        return res.status(401).json({ ok: false, error: 'Authentication required.' });
+      }
+      const challengeId =
+        typeof req.body?.challengeId === 'string' ? req.body.challengeId.trim() : '';
+      if (!challengeId) {
+        return res.status(400).json({ ok: false, error: 'Challenge ID is required.' });
+      }
+      const resent = await resendExistingChallenge({
+        challengeId,
+        expectedUserId: user.id,
+      });
+      if (resent.ok === false) {
+        return res.status(resent.status).json({
+          ok: false,
+          code: resent.code,
+          retryAfterSeconds: resent.retryAfterSeconds,
+          error: resent.error,
+        });
+      }
+      return res.json({ ok: true, challenge: resent.challenge });
+    } catch (err) {
+      return res.status(500).json({
         ok: false,
-        code: resent.code,
-        retryAfterSeconds: resent.retryAfterSeconds,
-        error: resent.error,
+        error: err instanceof Error ? err.message : 'Unable to resend verification code.',
       });
     }
-    return res.json({ ok: true, challenge: resent.challenge });
   });
 
   app.post('/api/security/2fa/toggle', async (req: Request, res: Response) => {
-    const user = await deps.authenticateReq(req);
-    if (!user) {
-      return res.status(401).json({ ok: false, error: 'Authentication required.' });
-    }
-    const action = req.body?.action === 'disable' ? 'disable' : req.body?.action === 'enable' ? 'enable' : null;
-    const challengeId =
-      typeof req.body?.challengeId === 'string' ? req.body.challengeId.trim() : '';
-    const code = typeof req.body?.code === 'string' ? req.body.code.trim() : '';
+    try {
+      const user = await deps.authenticateReq(req);
+      if (!user) {
+        return res.status(401).json({ ok: false, error: 'Authentication required.' });
+      }
+      const action = req.body?.action === 'disable' ? 'disable' : req.body?.action === 'enable' ? 'enable' : null;
+      const challengeId =
+        typeof req.body?.challengeId === 'string' ? req.body.challengeId.trim() : '';
+      const code = typeof req.body?.code === 'string' ? req.body.code.trim() : '';
 
-    if (!action || !challengeId || !code) {
-      return res.status(400).json({
+      if (!action || !challengeId || !code) {
+        return res.status(400).json({
+          ok: false,
+          code: 'INVALID_REQUEST',
+          error: 'Action, verification challenge ID, and 6-digit code are required.',
+        });
+      }
+
+      const expectedPurpose: EmailOtpPurpose = action === 'enable' ? 'enable_2fa' : 'disable_2fa';
+      const verified = await verifyChallengeCode({
+        challengeId,
+        code,
+        expectedPurpose,
+        expectedUserId: user.id,
+      });
+
+      if (verified.ok === false) {
+        return res.status(verified.status).json({
+          ok: false,
+          code: verified.code,
+          attemptsRemaining: verified.attemptsRemaining,
+          error: verified.error,
+        });
+      }
+
+      const nowIso = new Date(getNowMs()).toISOString();
+      const current = await getSecurityRecord(user.id);
+      const updated = await saveSecurityRecord({
+        ...current,
+        email_2fa_enabled: action === 'enable',
+        email_2fa_enabled_at: action === 'enable' ? nowIso : current.email_2fa_enabled_at,
+        last_security_verified_at: nowIso,
+      });
+
+      await recordAudit(
+        user.id,
+        action === 'enable' ? '2fa_enabled' : '2fa_disabled',
+        { emailMasked: maskEmailAddress(user.email) }
+      );
+
+      return res.json({
+        ok: true,
+        settings: toSafeSummary(updated, emailProviderOk),
+      });
+    } catch (err) {
+      return res.status(500).json({
         ok: false,
-        code: 'INVALID_REQUEST',
-        error: 'Action, verification challenge ID, and 6-digit code are required.',
+        error: err instanceof Error ? err.message : 'Failed to update Email 2FA setting.',
       });
     }
-
-    const expectedPurpose: EmailOtpPurpose = action === 'enable' ? 'enable_2fa' : 'disable_2fa';
-    const verified = await verifyChallengeCode({
-      challengeId,
-      code,
-      expectedPurpose,
-      expectedUserId: user.id,
-    });
-
-    if (verified.ok === false) {
-      return res.status(verified.status).json({
-        ok: false,
-        code: verified.code,
-        attemptsRemaining: verified.attemptsRemaining,
-        error: verified.error,
-      });
-    }
-
-    const nowIso = new Date(getNowMs()).toISOString();
-    const current = await getSecurityRecord(user.id);
-    const updated = await saveSecurityRecord({
-      ...current,
-      email_2fa_enabled: action === 'enable',
-      email_2fa_enabled_at: action === 'enable' ? nowIso : current.email_2fa_enabled_at,
-      last_security_verified_at: nowIso,
-    });
-
-    await recordAudit(
-      user.id,
-      action === 'enable' ? '2fa_enabled' : '2fa_disabled',
-      { emailMasked: maskEmailAddress(user.email) }
-    );
-
-    return res.json({
-      ok: true,
-      settings: toSafeSummary(updated, emailProviderOk),
-    });
   });
 
   // =========================================================================
@@ -1363,184 +1391,205 @@ export function registerSecurityAuthRoutes(app: Express, deps: SecurityRouteDeps
   };
 
   app.post('/api/security/app-pin/set', async (req: Request, res: Response) => {
-    const user = await deps.authenticateReq(req);
-    if (!user) {
-      return res.status(401).json({ ok: false, error: 'Authentication required.' });
-    }
-    const newPin = typeof req.body?.newPin === 'string' ? req.body.newPin.trim() : '';
-    const currentPin =
-      typeof req.body?.currentPin === 'string' ? req.body.currentPin.trim() : '';
-    const currentPassword =
-      typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : '';
+    try {
+      const user = await deps.authenticateReq(req);
+      if (!user) {
+        return res.status(401).json({ ok: false, error: 'Authentication required.' });
+      }
+      const newPin = typeof req.body?.newPin === 'string' ? req.body.newPin.trim() : '';
+      const currentPin =
+        typeof req.body?.currentPin === 'string' ? req.body.currentPin.trim() : '';
+      const currentPassword =
+        typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : '';
 
-    if (!isValidAppPinFormat(newPin)) {
-      return res.status(400).json({
-        ok: false,
-        code: 'INVALID_APP_PIN_FORMAT',
-        error: 'App PIN must be 4 to 6 numeric digits.',
-      });
-    }
-
-    const current = await getSecurityRecord(user.id);
-    const wasEnabled = Boolean(current.app_pin_enabled && current.app_pin_hash);
-
-    if (wasEnabled) {
-      if (currentPin) {
-        const pinCheck = await checkAndTrackPinVerification(current, currentPin);
-        if (pinCheck.ok === false) {
-          return res.status(pinCheck.status).json({
-            ok: false,
-            code: pinCheck.code,
-            attemptsRemaining: pinCheck.attemptsRemaining,
-            lockedUntil: pinCheck.lockedUntil,
-            retryAfterSeconds: pinCheck.retryAfterSeconds,
-            error: pinCheck.error,
-          });
-        }
-      } else if (currentPassword && user.email) {
-        const authCheck = await verifyPassword(user.email, currentPassword);
-        if (!authCheck.ok || authCheck.user?.id !== user.id) {
-          return res.status(401).json({
-            ok: false,
-            code: 'INVALID_PASSWORD',
-            error: 'Current password is incorrect.',
-          });
-        }
-      } else {
+      if (!isValidAppPinFormat(newPin)) {
         return res.status(400).json({
           ok: false,
-          code: 'CURRENT_PIN_REQUIRED',
-          error: 'Current App PIN or account password is required to change your PIN.',
+          code: 'INVALID_APP_PIN_FORMAT',
+          error: 'App PIN must be 4 to 6 numeric digits.',
         });
       }
+
+      const current = await getSecurityRecord(user.id);
+      const wasEnabled = Boolean(current.app_pin_enabled && current.app_pin_hash);
+
+      if (wasEnabled) {
+        if (currentPin) {
+          const pinCheck = await checkAndTrackPinVerification(current, currentPin);
+          if (pinCheck.ok === false) {
+            return res.status(pinCheck.status).json({
+              ok: false,
+              code: pinCheck.code,
+              attemptsRemaining: pinCheck.attemptsRemaining,
+              lockedUntil: pinCheck.lockedUntil,
+              retryAfterSeconds: pinCheck.retryAfterSeconds,
+              error: pinCheck.error,
+            });
+          }
+        } else if (currentPassword && user.email) {
+          const authCheck = await verifyPassword(user.email, currentPassword);
+          if (!authCheck.ok || authCheck.user?.id !== user.id) {
+            return res.status(401).json({
+              ok: false,
+              code: 'INVALID_PASSWORD',
+              error: 'Current password is incorrect.',
+            });
+          }
+        } else {
+          return res.status(400).json({
+            ok: false,
+            code: 'CURRENT_PIN_REQUIRED',
+            error: 'Current App PIN or account password is required to change your PIN.',
+          });
+        }
+      }
+
+      const pinHash = await hashAppPinAsync(newPin);
+      const nowIso = new Date(getNowMs()).toISOString();
+      const latest = await getSecurityRecord(user.id);
+      const updated = await saveSecurityRecord({
+        ...latest,
+        app_pin_enabled: true,
+        app_pin_hash: pinHash,
+        app_pin_version: (Number(latest.app_pin_version) || 1) + (wasEnabled ? 1 : 0),
+        app_pin_updated_at: nowIso,
+        failed_pin_attempts: 0,
+        pin_locked_until: null,
+        last_security_verified_at: nowIso,
+      });
+
+      await recordAudit(user.id, wasEnabled ? 'app_pin_changed' : 'app_pin_enabled', {
+        appPinVersion: updated.app_pin_version,
+      });
+
+      return res.json({
+        ok: true,
+        settings: toSafeSummary(updated, emailProviderOk),
+      });
+    } catch (err) {
+      return res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to save App PIN.',
+      });
     }
-
-    const pinHash = await hashAppPinAsync(newPin);
-    const nowIso = new Date(getNowMs()).toISOString();
-    const latest = await getSecurityRecord(user.id);
-    const updated = await saveSecurityRecord({
-      ...latest,
-      app_pin_enabled: true,
-      app_pin_hash: pinHash,
-      app_pin_version: (Number(latest.app_pin_version) || 1) + (wasEnabled ? 1 : 0),
-      app_pin_updated_at: nowIso,
-      failed_pin_attempts: 0,
-      pin_locked_until: null,
-      last_security_verified_at: nowIso,
-    });
-
-    await recordAudit(user.id, wasEnabled ? 'app_pin_changed' : 'app_pin_enabled', {
-      appPinVersion: updated.app_pin_version,
-    });
-
-    return res.json({
-      ok: true,
-      settings: toSafeSummary(updated, emailProviderOk),
-    });
   });
 
   app.post('/api/security/app-pin/disable', async (req: Request, res: Response) => {
-    const user = await deps.authenticateReq(req);
-    if (!user) {
-      return res.status(401).json({ ok: false, error: 'Authentication required.' });
-    }
-    const currentPin =
-      typeof req.body?.currentPin === 'string' ? req.body.currentPin.trim() : '';
-    const currentPassword =
-      typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : '';
-
-    const current = await getSecurityRecord(user.id);
-    if (current.app_pin_enabled && current.app_pin_hash) {
-      if (currentPin) {
-        const pinCheck = await checkAndTrackPinVerification(current, currentPin);
-        if (pinCheck.ok === false) {
-          return res.status(pinCheck.status).json({
-            ok: false,
-            code: pinCheck.code,
-            attemptsRemaining: pinCheck.attemptsRemaining,
-            lockedUntil: pinCheck.lockedUntil,
-            retryAfterSeconds: pinCheck.retryAfterSeconds,
-            error: pinCheck.error,
-          });
-        }
-      } else if (currentPassword && user.email) {
-        const authCheck = await verifyPassword(user.email, currentPassword);
-        if (!authCheck.ok || authCheck.user?.id !== user.id) {
-          return res.status(401).json({
-            ok: false,
-            code: 'INVALID_PASSWORD',
-            error: 'Current password is incorrect.',
-          });
-        }
-      } else {
-        return res.status(400).json({
-          ok: false,
-          code: 'CURRENT_PIN_REQUIRED',
-          error: 'Enter your current App PIN or account password to disable App PIN lock.',
-        });
+    try {
+      const user = await deps.authenticateReq(req);
+      if (!user) {
+        return res.status(401).json({ ok: false, error: 'Authentication required.' });
       }
+      const currentPin =
+        typeof req.body?.currentPin === 'string' ? req.body.currentPin.trim() : '';
+      const currentPassword =
+        typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : '';
+
+      const current = await getSecurityRecord(user.id);
+      if (current.app_pin_enabled && current.app_pin_hash) {
+        if (currentPin) {
+          const pinCheck = await checkAndTrackPinVerification(current, currentPin);
+          if (pinCheck.ok === false) {
+            return res.status(pinCheck.status).json({
+              ok: false,
+              code: pinCheck.code,
+              attemptsRemaining: pinCheck.attemptsRemaining,
+              lockedUntil: pinCheck.lockedUntil,
+              retryAfterSeconds: pinCheck.retryAfterSeconds,
+              error: pinCheck.error,
+            });
+          }
+        } else if (currentPassword && user.email) {
+          const authCheck = await verifyPassword(user.email, currentPassword);
+          if (!authCheck.ok || authCheck.user?.id !== user.id) {
+            return res.status(401).json({
+              ok: false,
+              code: 'INVALID_PASSWORD',
+              error: 'Current password is incorrect.',
+            });
+          }
+        } else {
+          return res.status(400).json({
+            ok: false,
+            code: 'CURRENT_PIN_REQUIRED',
+            error: 'Enter your current App PIN or account password to disable App PIN lock.',
+          });
+        }
+      }
+
+      const nowIso = new Date(getNowMs()).toISOString();
+      const updated = await saveSecurityRecord({
+        ...current,
+        app_pin_enabled: false,
+        app_pin_hash: null,
+        app_pin_version: (Number(current.app_pin_version) || 1) + 1,
+        app_pin_updated_at: nowIso,
+        failed_pin_attempts: 0,
+        pin_locked_until: null,
+        last_security_verified_at: nowIso,
+      });
+
+      await recordAudit(user.id, 'app_pin_disabled', {
+        appPinVersion: updated.app_pin_version,
+      });
+
+      return res.json({
+        ok: true,
+        settings: toSafeSummary(updated, emailProviderOk),
+      });
+    } catch (err) {
+      return res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to disable App PIN.',
+      });
     }
-
-    const nowIso = new Date(getNowMs()).toISOString();
-    const updated = await saveSecurityRecord({
-      ...current,
-      app_pin_enabled: false,
-      app_pin_hash: null,
-      app_pin_version: (Number(current.app_pin_version) || 1) + 1,
-      app_pin_updated_at: nowIso,
-      failed_pin_attempts: 0,
-      pin_locked_until: null,
-      last_security_verified_at: nowIso,
-    });
-
-    await recordAudit(user.id, 'app_pin_disabled', {
-      appPinVersion: updated.app_pin_version,
-    });
-
-    return res.json({
-      ok: true,
-      settings: toSafeSummary(updated, emailProviderOk),
-    });
   });
 
   app.post('/api/security/app-pin/verify', async (req: Request, res: Response) => {
-    const user = await deps.authenticateReq(req);
-    if (!user) {
-      return res.status(401).json({ ok: false, error: 'Authentication required.' });
-    }
-    const pin = typeof req.body?.pin === 'string' ? req.body.pin.trim() : '';
-    if (!isValidAppPinFormat(pin)) {
-      return res.status(400).json({
-        ok: false,
-        code: 'INVALID_APP_PIN_FORMAT',
-        error: 'App PIN must be 4 to 6 numeric digits.',
-      });
-    }
+    try {
+      const user = await deps.authenticateReq(req);
+      if (!user) {
+        return res.status(401).json({ ok: false, error: 'Authentication required.' });
+      }
+      const pin = typeof req.body?.pin === 'string' ? req.body.pin.trim() : '';
+      if (!isValidAppPinFormat(pin)) {
+        return res.status(400).json({
+          ok: false,
+          code: 'INVALID_APP_PIN_FORMAT',
+          error: 'App PIN must be 4 to 6 numeric digits.',
+        });
+      }
 
-    const current = await getSecurityRecord(user.id);
-    if (!current.app_pin_enabled || !current.app_pin_hash) {
+      const current = await getSecurityRecord(user.id);
+      if (!current.app_pin_enabled || !current.app_pin_hash) {
+        return res.json({
+          ok: true,
+          settings: toSafeSummary(current, emailProviderOk),
+        });
+      }
+
+      const pinCheck = await checkAndTrackPinVerification(current, pin);
+      if (pinCheck.ok === false) {
+        return res.status(pinCheck.status).json({
+          ok: false,
+          code: pinCheck.code,
+          attemptsRemaining: pinCheck.attemptsRemaining,
+          lockedUntil: pinCheck.lockedUntil,
+          retryAfterSeconds: pinCheck.retryAfterSeconds,
+          error: pinCheck.error,
+        });
+      }
+
       return res.json({
         ok: true,
-        settings: toSafeSummary(current, emailProviderOk),
+        settings: toSafeSummary(pinCheck.record, emailProviderOk),
       });
-    }
-
-    const pinCheck = await checkAndTrackPinVerification(current, pin);
-    if (pinCheck.ok === false) {
-      return res.status(pinCheck.status).json({
+    } catch (err) {
+      return res.status(500).json({
         ok: false,
-        code: pinCheck.code,
-        attemptsRemaining: pinCheck.attemptsRemaining,
-        lockedUntil: pinCheck.lockedUntil,
-        retryAfterSeconds: pinCheck.retryAfterSeconds,
-        error: pinCheck.error,
+        error: err instanceof Error ? err.message : 'Unable to verify App PIN.',
       });
     }
-
-    return res.json({
-      ok: true,
-      settings: toSafeSummary(pinCheck.record, emailProviderOk),
-    });
   });
 
   // =========================================================================

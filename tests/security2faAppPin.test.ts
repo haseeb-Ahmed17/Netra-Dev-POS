@@ -18,6 +18,7 @@ import {
 import {
   clearAppPinState,
   clearAppPinUnlockedForSession,
+  fetchAccountSecuritySettings,
   isAppPinUnlockedForSession,
   loadAppPinState,
   markAppPinUnlockedForSession,
@@ -25,6 +26,9 @@ import {
   syncLocalAppPinStateFromServerSummary,
   verifyAppPinUnlock,
 } from '../src/lib/securityClient';
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { AccountSecuritySettingsSection } from '../src/components/AccountSecuritySettingsSection';
 import {
   OFFLINE_AUTH_GRACE_MS,
   buildStarterWorkspace,
@@ -726,6 +730,8 @@ async function runTests(): Promise<void> {
   // Verify zero plaintext secret storage references in UI components
   const authViewSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/components/AuthView.tsx'), 'utf8');
   const secSettingsSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/components/AccountSecuritySettingsSection.tsx'), 'utf8');
+  const appSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/App.tsx'), 'utf8');
+  const supabaseClientSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/lib/supabaseClient.ts'), 'utf8');
   for (const [name, src] of [
     ['AuthView.tsx', authViewSrc],
     ['AppPinLockModal.tsx', appPinModalSrc],
@@ -733,6 +739,249 @@ async function runTests(): Promise<void> {
   ] as const) {
     assert(!src.includes('SUPABASE_SERVICE_ROLE_KEY'), `${name} must never reference service role key`);
     assert(!src.includes('RESEND_API_KEY'), `${name} must never reference email provider secret`);
+  }
+
+  // -------------------------------------------------------------------------
+  // 5. Account Security UI Regression: No Infinite Loading Loop, Super Admin,
+  //    Client Error vs Offline Distinction, & Server 500 Error Handling
+  // -------------------------------------------------------------------------
+  // A) Verify React callback stability & networkReachable recovery invariants
+  assert(
+    secSettingsSrc.includes('onSecurityUpdatedRef') &&
+      /useCallback\(async \(\) => \{[\s\S]*finally\s*\{[\s\S]*setLoading\(false\)[\s\S]*\}\s*\}, \[userId\]\)/.test(
+        secSettingsSrc
+      ),
+    'AccountSecuritySettingsSection loadSettings must depend only on [userId] via onSecurityUpdatedRef and always clear loading in finally'
+  );
+  assert(
+    secSettingsSrc.includes('if (!res.offline && res.error)'),
+    'AccountSecuritySettingsSection surfaces non-offline HTTP/auth errors instead of silently locking'
+  );
+  assert(
+    appSrc.includes('const handleSecurityUpdated = useCallback(') &&
+      appSrc.includes('setNetworkReachable(true);') &&
+      appSrc.includes('onSecurityUpdated={handleSecurityUpdated}'),
+    'App.tsx memoizes handleSecurityUpdated with shallow bailout and restores networkReachable on successful security fetch'
+  );
+  assert(
+    supabaseClientSrc.includes('refreshSession') &&
+      supabaseClientSrc.includes('forceRefresh'),
+    'getAuthenticatedRequestHeaders supports proactive & forced session token refresh'
+  );
+
+  // SSR smoke test: AccountSecuritySettingsSection renders Enable Email 2FA & Enable App PIN buttons cleanly
+  const onlineMarkup = renderToStaticMarkup(
+    React.createElement(AccountSecuritySettingsSection, {
+      userId: 'super-admin-ui-1',
+      userEmail: 'bc260436573mha@vu.edu.pk',
+      isOffline: false,
+      t: TRANSLATIONS.en,
+    })
+  );
+  assert(
+    onlineMarkup.includes(TRANSLATIONS.en.secEnable2faBtn) &&
+      onlineMarkup.includes(TRANSLATIONS.en.secEnableAppPinBtn) &&
+      !onlineMarkup.includes(TRANSLATIONS.en.secOfflineUnavailableNote),
+    'Online AccountSecuritySettingsSection renders both controls without offline banner'
+  );
+  const offlineMarkup = renderToStaticMarkup(
+    React.createElement(AccountSecuritySettingsSection, {
+      userId: 'super-admin-ui-1',
+      userEmail: 'bc260436573mha@vu.edu.pk',
+      isOffline: true,
+      t: TRANSLATIONS.en,
+    })
+  );
+  assert(
+    offlineMarkup.includes(TRANSLATIONS.en.secOfflineUnavailableNote),
+    'Offline AccountSecuritySettingsSection shows offline restriction banner'
+  );
+
+  // B) Client fetchAccountSecuritySettings distinguishes HTTP 401/500 errors from offline network failures
+  const originalFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify({ ok: false, error: 'Authentication required.' }), {
+        status: 401,
+        headers: { 'Content-Type': 'application/json' },
+      })) as typeof fetch;
+    const unauthSettingsRes = await fetchAccountSecuritySettings('client-test-user-1');
+    assertEqual(unauthSettingsRes.ok, false, '401 settings returns ok=false');
+    assertEqual(unauthSettingsRes.offline, false, '401 settings must not misclassify as offline');
+    assertEqual(
+      unauthSettingsRes.error,
+      'Authentication required.',
+      '401 error message surfaced cleanly'
+    );
+
+    globalThis.fetch = (async () => {
+      throw new TypeError('Failed to fetch');
+    }) as typeof fetch;
+    const netFailSettingsRes = await fetchAccountSecuritySettings('client-test-user-1');
+    assertEqual(netFailSettingsRes.ok, false, 'Network failure returns ok=false');
+    assertEqual(netFailSettingsRes.offline, true, 'Network exception classified as offline=true');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+
+  // C) Super Admin can enable Email 2FA & App PIN while security checks remain enforced,
+  //    and unexpected store errors return JSON 500 safely
+  const superAdminStore = new SecurityAuthMemoryStore();
+  const superAdminEmails: Array<{ to: string; purpose: string; code: string }> = [];
+  const superAdminUser = {
+    id: 'super-admin-tenant-1',
+    email: 'bc260436573mha@vu.edu.pk',
+    shopName: 'SmartBitz HQ',
+    emailConfirmed: true,
+    appMetadataRole: 'super_admin',
+    jwt: 'test-jwt-super-admin',
+  };
+  const superAdminPw = 'FounderStrong#2026';
+
+  const superAdminApp = createPosExpressApp({
+    securityStoreOverride: superAdminStore,
+    securityEmailSenderOverride: async (payload) => {
+      superAdminEmails.push({ to: payload.to, purpose: payload.purpose, code: payload.code });
+      return { ok: true, provider: 'test-capture' };
+    },
+    securityPasswordVerifierOverride: async (email, password) => {
+      if (email === superAdminUser.email && password === superAdminPw) {
+        return {
+          ok: true,
+          user: {
+            id: superAdminUser.id,
+            email: superAdminUser.email,
+            shopName: superAdminUser.shopName,
+            emailConfirmed: true,
+          },
+          session: {
+            access_token: 'super-admin-access-token',
+            refresh_token: 'super-admin-refresh-token',
+            expires_at: Math.floor(Date.now() / 1000) + 3600,
+          },
+        };
+      }
+      return { ok: false, status: 401, error: 'Invalid email or password.' };
+    },
+    authenticateOverride: async (req) => {
+      if (req.header('authorization') === `Bearer ${superAdminUser.jwt}`) {
+        return superAdminUser;
+      }
+      return null;
+    },
+  });
+
+  const saServer = http.createServer(superAdminApp);
+  await new Promise<void>((resolve) => saServer.listen(0, '127.0.0.1', resolve));
+  const saAddr = saServer.address();
+  if (!saAddr || typeof saAddr === 'string') {
+    throw new Error('Failed to start Super Admin test server');
+  }
+  const saBaseUrl = `http://127.0.0.1:${saAddr.port}`;
+  try {
+    const saHeaders = { Authorization: `Bearer ${superAdminUser.jwt}` };
+
+    // Unauthenticated still blocked
+    const saNoAuth = await requestJson(saBaseUrl, 'GET', '/api/security/settings');
+    assertEqual(saNoAuth.status, 401, 'Unauthenticated request blocked for security settings');
+
+    // Super Admin loads security settings
+    const saGet = await requestJson(saBaseUrl, 'GET', '/api/security/settings', undefined, saHeaders);
+    assertEqual(saGet.status, 200, 'Super Admin loads security settings cleanly');
+
+    // Wrong password still rejected for Super Admin 2FA toggle (no bypass)
+    const saBadPw = await requestJson(
+      saBaseUrl,
+      'POST',
+      '/api/security/2fa/challenge',
+      { action: 'enable', currentPassword: 'wrong' },
+      saHeaders
+    );
+    assertEqual(saBadPw.status, 401, 'Super Admin must still pass password re-verification');
+
+    // Valid password + OTP enables Email 2FA for Super Admin
+    const saChallenge = await requestJson(
+      saBaseUrl,
+      'POST',
+      '/api/security/2fa/challenge',
+      { action: 'enable', currentPassword: superAdminPw },
+      saHeaders
+    );
+    assertEqual(saChallenge.status, 200, 'Super Admin receives 2FA challenge');
+    const saOtp = superAdminEmails[superAdminEmails.length - 1]!.code;
+    const saEnable2fa = await requestJson(
+      saBaseUrl,
+      'POST',
+      '/api/security/2fa/toggle',
+      {
+        action: 'enable',
+        challengeId: (saChallenge.json.challenge as Record<string, unknown>).challengeId,
+        code: saOtp,
+      },
+      saHeaders
+    );
+    assertEqual(saEnable2fa.status, 200, 'Super Admin enables Email 2FA with valid OTP');
+    assertEqual(
+      (saEnable2fa.json.settings as Record<string, unknown>).email2faEnabled,
+      true,
+      'Super Admin Email 2FA enabled'
+    );
+
+    // Super Admin enables App PIN while format & re-auth rules remain enforced
+    const saBadPin = await requestJson(
+      saBaseUrl,
+      'POST',
+      '/api/security/app-pin/set',
+      { newPin: '12' },
+      saHeaders
+    );
+    assertEqual(saBadPin.status, 400, 'Invalid App PIN format rejected for Super Admin');
+
+    const saSetPin = await requestJson(
+      saBaseUrl,
+      'POST',
+      '/api/security/app-pin/set',
+      { newPin: '654321' },
+      saHeaders
+    );
+    assertEqual(saSetPin.status, 200, 'Super Admin sets App PIN');
+    assertEqual(
+      (saSetPin.json.settings as Record<string, unknown>).appPinEnabled,
+      true,
+      'Super Admin App PIN enabled'
+    );
+
+    // Unexpected backend exception returns structured JSON 500 instead of hanging
+    const throwingStore = new SecurityAuthMemoryStore();
+    throwingStore.settings.get = () => {
+      throw new Error('Simulated database failure');
+    };
+    const throwingApp = createPosExpressApp({
+      securityStoreOverride: throwingStore,
+      authenticateOverride: async () => superAdminUser,
+    });
+    const errServer = http.createServer(throwingApp);
+    await new Promise<void>((resolve) => errServer.listen(0, '127.0.0.1', resolve));
+    const errAddr = errServer.address();
+    if (!errAddr || typeof errAddr === 'string') {
+      throw new Error('Failed to start error-handling test server');
+    }
+    try {
+      const errRes = await requestJson(
+        `http://127.0.0.1:${errAddr.port}`,
+        'GET',
+        '/api/security/settings',
+        undefined,
+        saHeaders
+      );
+      assertEqual(errRes.status, 500, 'Unhandled store error returns clean 500 JSON');
+      assertEqual(errRes.json.ok, false, 'Error JSON includes ok=false');
+      assertEqual(errRes.json.error, 'Simulated database failure', 'Error JSON surfaces reason');
+    } finally {
+      await new Promise<void>((resolve) => errServer.close(() => resolve()));
+    }
+  } finally {
+    await new Promise<void>((resolve) => saServer.close(() => resolve()));
   }
 
   console.log('ALL SECURITY 2FA + APP PIN + FORGOT PIN TESTS PASSED');

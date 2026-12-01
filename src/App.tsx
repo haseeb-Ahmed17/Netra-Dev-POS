@@ -838,6 +838,7 @@ export default function App() {
     void fetchAccountSecuritySettings(user.id).then((res) => {
       if (!active) return;
       if (res.ok && res.summary) {
+        setNetworkReachable(true);
         const enabled = Boolean(res.summary.appPinEnabled);
         const ver = Number(res.summary.appPinVersion) || 1;
         const unlocked = !enabled || isAppPinUnlockedForSession(user.id, ver);
@@ -974,6 +975,41 @@ export default function App() {
     },
     [user, activeEmployee, activeRole, activeBranch, updateExtended]
   );
+
+  const handleSecurityUpdated = useCallback(
+    (sec: AccountSecuritySettingsSummary) => {
+      if (!user) return;
+      setNetworkReachable(true);
+      const enabled = Boolean(sec.appPinEnabled);
+      const ver = Number(sec.appPinVersion) || 1;
+      const unlocked = !enabled || isAppPinUnlockedForSession(user.id, ver);
+      setAppPinState((prev) =>
+        prev.checkedUserId === user.id &&
+        prev.enabled === enabled &&
+        prev.version === ver &&
+        prev.unlocked === unlocked
+          ? prev
+          : {
+              checkedUserId: user.id,
+              enabled,
+              version: ver,
+              unlocked,
+            }
+      );
+    },
+    [user]
+  );
+
+  const handleLockAppNow = useCallback(() => {
+    if (!user) return;
+    clearAppPinUnlockedForSession(user.id);
+    setAppPinState((prev) => ({
+      ...prev,
+      checkedUserId: user.id,
+      enabled: true,
+      unlocked: false,
+    }));
+  }, [user]);
 
   const recordEmployeeActivity = useCallback(
     (
@@ -4516,25 +4552,8 @@ export default function App() {
                 isOffline={!isEffectiveOnline}
                 settings={storeSettings}
                 onSaveSettings={handleSaveStoreSettings}
-                onSecurityUpdated={(sec: AccountSecuritySettingsSummary) => {
-                  const enabled = Boolean(sec.appPinEnabled);
-                  const ver = Number(sec.appPinVersion) || 1;
-                  setAppPinState({
-                    checkedUserId: user.id,
-                    enabled,
-                    version: ver,
-                    unlocked: !enabled || isAppPinUnlockedForSession(user.id, ver),
-                  });
-                }}
-                onLockAppNow={() => {
-                  clearAppPinUnlockedForSession(user.id);
-                  setAppPinState((prev) => ({
-                    ...prev,
-                    checkedUserId: user.id,
-                    enabled: true,
-                    unlocked: false,
-                  }));
-                }}
+                onSecurityUpdated={handleSecurityUpdated}
+                onLockAppNow={handleLockAppNow}
                 t={t}
               />
             )}
