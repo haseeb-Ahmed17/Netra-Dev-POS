@@ -28,6 +28,7 @@ const CUSTOMIZABLE_ACTIONS: RoleAction[] = ALL_ROLE_ACTIONS.filter(
 interface StaffViewProps {
   employees: Employee[];
   activeEmployeeId: string | null;
+  staffPinLockEnabled?: boolean;
   branches?: Branch[];
   maxEmployees?: number;
   onSaveEmployee: (payload: {
@@ -71,6 +72,7 @@ const EMPTY_FORM: EmployeeFormState = {
 export function StaffView({
   employees,
   activeEmployeeId,
+  staffPinLockEnabled = false,
   branches = [],
   maxEmployees,
   onSaveEmployee,
@@ -371,7 +373,7 @@ export function StaffView({
                     </td>
                     <td className="py-3.5 px-5 text-end whitespace-nowrap">
                       <div className="inline-flex items-center gap-1.5">
-                        {emp.isActive && !isCurrent && (
+                        {staffPinLockEnabled && emp.isActive && !isCurrent && (
                           <button
                             type="button"
                             onClick={() => onRequestSwitchEmployee(emp.id)}

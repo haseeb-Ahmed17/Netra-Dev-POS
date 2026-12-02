@@ -18,6 +18,7 @@ interface TopBarProps {
   mobileMenuOpen: boolean;
   isSuperAdmin: boolean;
   subscription: SubscriptionRecord | null;
+  showLockRegister?: boolean;
   onLockScreen: () => void;
   isOnline: boolean;
   canRetrySync?: boolean;
@@ -37,6 +38,7 @@ export function TopBar({
   mobileMenuOpen,
   isSuperAdmin,
   subscription,
+  showLockRegister = false,
   onLockScreen,
   isOnline,
   canRetrySync,
@@ -167,16 +169,18 @@ export function TopBar({
         <div className="flex items-center gap-2 shrink-0">
           <PWAInstallButton lang={lang} variant="topbar" />
 
-          <button
-            type="button"
-            onClick={onLockScreen}
-            title={t.lockScreenBtn}
-            aria-label={t.lockScreenBtn}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-amber-900 bg-amber-50 hover:bg-amber-100 border border-amber-200 rounded-lg transition-colors whitespace-nowrap shrink-0 min-h-[38px] cursor-pointer"
-          >
-            <Lock className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-            <span className="hidden md:inline">{t.lockScreenBtn}</span>
-          </button>
+          {showLockRegister && (
+            <button
+              type="button"
+              onClick={onLockScreen}
+              title={t.lockScreenBtn}
+              aria-label={t.lockScreenBtn}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-amber-900 bg-amber-50 hover:bg-amber-100 border border-amber-200 rounded-lg transition-colors whitespace-nowrap shrink-0 min-h-[38px] cursor-pointer"
+            >
+              <Lock className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              <span className="hidden md:inline">{t.lockScreenBtn}</span>
+            </button>
+          )}
 
           <button
             type="button"

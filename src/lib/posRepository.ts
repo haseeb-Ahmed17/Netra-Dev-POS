@@ -2564,13 +2564,17 @@ function mapStoreSettingsFromRow(
       typeof row.online_payment_enabled === 'boolean'
         ? row.online_payment_enabled
         : defaults.onlinePaymentEnabled,
+    staffPinLockEnabled:
+      typeof row.staff_pin_lock_enabled === 'boolean'
+        ? row.staff_pin_lock_enabled
+        : defaults.staffPinLockEnabled,
   };
 }
 
 function mapStoreSettingsToRow(
   settings: StoreSettings,
   userId: string,
-  tier: 'omnichannel' | 'extended' | 'wallets' | 'core' = 'extended'
+  tier: 'staff_lock' | 'omnichannel' | 'extended' | 'wallets' | 'core' = 'extended'
 ) {
   const core = {
     user_id: userId,
@@ -2612,7 +2616,7 @@ function mapStoreSettingsToRow(
     whatsapp_template_reminder: settings.whatsappTemplateReminder ?? '',
   };
   if (tier === 'extended') return extended;
-  return {
+  const omnichannel = {
     ...extended,
     storefront_slug: settings.storefrontSlug?.trim() || null,
     storefront_enabled: Boolean(settings.storefrontEnabled),
@@ -2620,6 +2624,11 @@ function mapStoreSettingsToRow(
     cod_enabled: settings.codEnabled !== false,
     whatsapp_business_phone_id: settings.whatsappPhoneNumberId?.trim() || null,
     online_payment_enabled: Boolean(settings.onlinePaymentEnabled),
+  };
+  if (tier === 'omnichannel') return omnichannel;
+  return {
+    ...omnichannel,
+    staff_pin_lock_enabled: Boolean(settings.staffPinLockEnabled),
   };
 }
 
@@ -3074,12 +3083,15 @@ export async function fetchWorkspaceData(
       let customers = (crmCustRes.data ?? []).map(mapCustomerFromRow);
       const employees: Employee[] = resolvedCloudEmployees ?? [];
       const expenses = (expRes.data ?? []).map(mapExpenseFromRow);
-      let storeSettings = {
+      const settingsRow = settingsRes.data as Record<string, unknown> | null;
+      const rowHasStaffPinLock =
+        settingsRow !== null && typeof settingsRow.staff_pin_lock_enabled === 'boolean';
+      let storeSettings: StoreSettings = {
         ...localCached.storeSettings,
-        ...mapStoreSettingsFromRow(
-          settingsRes.data as Record<string, unknown> | null,
-          shopName
-        ),
+        ...mapStoreSettingsFromRow(settingsRow, shopName),
+        staffPinLockEnabled: rowHasStaffPinLock
+          ? Boolean(settingsRow!.staff_pin_lock_enabled)
+          : Boolean(localCached.storeSettings.staffPinLockEnabled),
       };
 
       let seedError: string | null = null;
@@ -5119,6 +5131,35 @@ export async function deleteEmployeeRecord(
   return null;
 }
 
+export async function ensureOwnerStaffRlsSession(): Promise<boolean> {
+  if (!isSupabaseConfigured || !supabase) return true;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return true;
+  const accessToken = await getSupabaseAccessToken();
+  if (!accessToken || typeof fetch !== 'function') return false;
+
+  try {
+    const resp = await fetch(resolveApiUrl('/api/staff/owner-session'), {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${accessToken}`,
+      },
+    });
+    if (!resp.ok || !isJsonApiResponse(resp)) return false;
+    const data = (await resp.json().catch(() => ({}))) as {
+      ok?: boolean;
+      session?: { token?: string } | null;
+    };
+    if (data.ok && data.session?.token) {
+      setStaffSessionHeaderToken(data.session.token);
+      return true;
+    }
+    return Boolean(data.ok);
+  } catch {
+    return false;
+  }
+}
+
 export async function upsertStoreSettingsRecord(
   userId: string,
   settings: StoreSettings
@@ -5128,6 +5169,13 @@ export async function upsertStoreSettingsRecord(
   saveLocalWorkspace(userId, ws);
 
   if (isSupabaseConfigured && supabase) {
+    const withLock = await supabase
+      .from('store_settings')
+      .upsert(mapStoreSettingsToRow(settings, userId, 'staff_lock'));
+    if (!withLock.error) return null;
+    if (!isMissingColumnError(withLock.error.message)) {
+      return withLock.error.message;
+    }
     const first = await supabase
       .from('store_settings')
       .upsert(mapStoreSettingsToRow(settings, userId, 'omnichannel'));

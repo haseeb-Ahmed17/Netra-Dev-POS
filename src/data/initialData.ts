@@ -771,6 +771,7 @@ export function createDefaultStoreSettings(shopName = 'Khaas Retail'): StoreSett
       '*{shopName}*\nCustomer: {customerName}\nBill: {receiptNumber} | {dateTime}\n\n{itemsList}\n\nTotal: Rs. {total}\nPaid: Rs. {paid}\nOutstanding Balance: Rs. {balance}\nThank you!',
     whatsappTemplateReminder:
       '*{shopName} — Payment Reminder*\nDear {customerName},\nCurrent Outstanding Balance: Rs. {balance}\nDue Date: {dueDate}\nPlease contact {shopPhone} if you need assistance.',
+    staffPinLockEnabled: false,
   };
 }
 

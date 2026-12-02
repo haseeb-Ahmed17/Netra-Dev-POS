@@ -76,6 +76,7 @@ import {
   deleteEmployeeRecord,
   deleteExpenseRecord,
   deleteProductRecord,
+  ensureOwnerStaffRlsSession,
   ensureUserSubscription,
   fetchAllSubscriptions,
   fetchLatestCustomersForPos,
@@ -347,13 +348,14 @@ export default function App() {
   const [whatsappServerConfigured, setWhatsappServerConfigured] = useState(false);
 
   const t = TRANSLATIONS[lang];
+  const staffPinLockEnabled = Boolean(storeSettings.staffPinLockEnabled);
   const isWorkspaceBootstrapReady = Boolean(
     user && workspaceLoadedUserId === user.id && !loadingData
   );
   const adminConfigured = hasConfiguredAdmin(employees, {
     allowDemoFixturePins: user?.id === 'demo-shopkeeper-1',
   });
-  const needsInitialAdminSetup = !adminConfigured;
+  const needsInitialAdminSetup = staffPinLockEnabled && !adminConfigured;
   const isEffectiveOnline = browserOnline && networkReachable;
   const isSubscriptionLocked = Boolean(
     user &&
@@ -381,6 +383,7 @@ export default function App() {
       loadingData,
       workspaceLoadedUserIdMatchesUser: workspaceLoadedUserId === user.id,
       isWorkspaceBootstrapReady,
+      staffPinLockEnabled,
       hasConfiguredAdmin: adminConfigured,
       needsInitialAdminSetup,
       isScreenLocked,
@@ -401,6 +404,7 @@ export default function App() {
     loadingData,
     workspaceLoadedUserId,
     isWorkspaceBootstrapReady,
+    staffPinLockEnabled,
     adminConfigured,
     needsInitialAdminSetup,
     isScreenLocked,
@@ -506,6 +510,41 @@ export default function App() {
       setPendingSyncCount(getOfflineQueue(userId).length);
 
       const activeList = ws.employees.filter((e) => e.isActive);
+      const lockEnabled = Boolean(ws.storeSettings?.staffPinLockEnabled);
+
+      if (!lockEnabled) {
+        setPendingSwitchEmployeeId(null);
+        setShowStaffModal(false);
+        setIsScreenLocked(false);
+
+        const candidateSession =
+          ws.refreshedStaffSession ?? loadStoredStaffSession(userId);
+        const sessionEmployee = candidateSession
+          ? activeList.find(
+              (e) => e.id === candidateSession.employeeId && e.hasPin !== false
+            )
+          : undefined;
+
+        if (candidateSession && sessionEmployee) {
+          const syncedSession: StaffSessionInfo = {
+            ...candidateSession,
+            role: sessionEmployee.role,
+          };
+          saveStoredStaffSession(userId, syncedSession);
+          setStaffSession(syncedSession);
+          setActiveEmployeeId(sessionEmployee.id);
+          return;
+        }
+
+        saveStoredStaffSession(userId, null);
+        setStaffSession(null);
+        setActiveEmployeeId(null);
+        if (!ws.isOffline && activeList.length > 0) {
+          void ensureOwnerStaffRlsSession();
+        }
+        return;
+      }
+
       const adminConfigured = hasConfiguredAdmin(ws.employees, {
         allowDemoFixturePins: userId === 'demo-shopkeeper-1',
       });
@@ -892,11 +931,19 @@ export default function App() {
 
   const activeEmployee = useMemo(() => {
     const activeList = employees.filter((e) => e.isActive);
-    if (!staffSession || isScreenLocked) return null;
-    return activeList.find((e) => e.id === (activeEmployeeId ?? staffSession.employeeId)) ?? null;
-  }, [employees, activeEmployeeId, staffSession, isScreenLocked]);
+    if (staffPinLockEnabled) {
+      if (!staffSession || isScreenLocked) return null;
+      return activeList.find((e) => e.id === (activeEmployeeId ?? staffSession.employeeId)) ?? null;
+    }
+    if (staffSession && !isScreenLocked) {
+      return activeList.find((e) => e.id === (activeEmployeeId ?? staffSession.employeeId)) ?? null;
+    }
+    return activeList.find((e) => e.role === 'admin') ?? null;
+  }, [employees, activeEmployeeId, staffSession, isScreenLocked, staffPinLockEnabled]);
 
-  const activeRole: EmployeeRole = activeEmployee?.role ?? staffSession?.role ?? 'cashier';
+  const activeRole: EmployeeRole = staffPinLockEnabled
+    ? activeEmployee?.role ?? staffSession?.role ?? 'cashier'
+    : activeEmployee?.role ?? staffSession?.role ?? 'admin';
 
   const activeBranch = useMemo(
     () =>
@@ -1413,7 +1460,7 @@ export default function App() {
     inlineNewUdhaarCustomer,
   }: PosCheckoutPayload): Promise<OrderRecord | null> => {
     if (!user || cart.length === 0 || isSubscriptionLocked) return null;
-    if (isScreenLocked || !staffSession) {
+    if (staffPinLockEnabled && (isScreenLocked || !staffSession)) {
       setRbacNotice(t.lockScreenSubtitle);
       return null;
     }
@@ -3005,6 +3052,9 @@ export default function App() {
         ? prev.map((e) => (e.id === employee.id ? employee : e))
         : [...prev, employee]
     );
+    if (!staffPinLockEnabled && !staffSession && employee.isActive && isEffectiveOnline) {
+      void ensureOwnerStaffRlsSession();
+    }
     return null;
   };
 
@@ -3025,6 +3075,46 @@ export default function App() {
     upsertStoreSettingsRecord(user.id, nextSettings).then((syncErr) => {
       if (syncErr) setCloudSyncError(syncErr);
     });
+  };
+
+  const handleToggleStaffPinLock = async (enabled: boolean) => {
+    if (!user || !guardAction('settings.write')) return;
+    const nextSettings: StoreSettings = {
+      ...storeSettings,
+      staffPinLockEnabled: enabled,
+    };
+    setStoreSettings(nextSettings);
+    const syncErr = await upsertStoreSettingsRecord(user.id, nextSettings);
+    if (syncErr) {
+      setCloudSyncError(syncErr);
+    }
+
+    if (enabled) {
+      saveStoredStaffSession(user.id, null);
+      setStaffSession(null);
+      setActiveEmployeeId(null);
+      setPendingSwitchEmployeeId(null);
+      setIsScreenLocked(true);
+      recordAudit(
+        'permission_change',
+        'Enabled Staff PIN / Register Lock',
+        adminConfigured ? 'PIN lock activated for register' : 'Initial Admin PIN setup required'
+      );
+      return;
+    }
+
+    setIsScreenLocked(false);
+    setShowStaffModal(false);
+    setPendingSwitchEmployeeId(null);
+    setRbacNotice(null);
+    recordAudit(
+      'permission_change',
+      'Disabled Staff PIN / Register Lock',
+      'Direct POS access restored without PIN prompt'
+    );
+    if (isEffectiveOnline && employees.some((e) => e.isActive)) {
+      await ensureOwnerStaffRlsSession();
+    }
   };
 
   // Phase 5: Daily Shop Expenses & SaaS Subscription Handlers
@@ -3593,6 +3683,7 @@ export default function App() {
   };
 
   const handleLockScreen = () => {
+    if (!staffPinLockEnabled) return;
     if (activeEmployee) {
       recordEmployeeActivity(activeEmployee.id, activeEmployee.name, activeRole, 'lock');
     }
@@ -3675,9 +3766,9 @@ export default function App() {
   }, [user]);
 
   useEffect(() => {
-    if (!user || !staffSession || activeTab !== 'orders_omnichannel') return;
+    if (!user || (staffPinLockEnabled && !staffSession) || activeTab !== 'orders_omnichannel') return;
     void handleRefreshOmnichannelOrders();
-  }, [user, staffSession, activeTab, handleRefreshOmnichannelOrders]);
+  }, [user, staffPinLockEnabled, staffSession, activeTab, handleRefreshOmnichannelOrders]);
 
   const handleCreateOmnichannelOrder = async (payload: {
     channel: import('./types').OrderChannel;
@@ -4092,6 +4183,7 @@ export default function App() {
         mobileMenuOpen={mobileMenuOpen}
         isSuperAdmin={isSuperAdmin}
         subscription={subscription}
+        showLockRegister={staffPinLockEnabled}
         onLockScreen={handleLockScreen}
         isOnline={isEffectiveOnline}
         canRetrySync={browserOnline}
@@ -4109,8 +4201,11 @@ export default function App() {
         activeTab={activeTab}
         onSelectTab={setActiveTab}
         activeRole={activeRole}
-        activeEmployeeName={activeEmployee?.name ?? t.roleCashier}
+        activeEmployeeName={
+          activeEmployee?.name ?? (staffPinLockEnabled ? t.roleCashier : activeStoreName)
+        }
         isSuperAdmin={isSuperAdmin}
+        staffPinLockEnabled={staffPinLockEnabled}
         onOpenStaffSwitcher={() => {
           setPendingSwitchEmployeeId(null);
           setShowStaffModal(true);
@@ -4229,7 +4324,7 @@ export default function App() {
                 scannerDisabled={
                   Boolean(activeReceiptOrder) ||
                   showStaffModal ||
-                  isScreenLocked ||
+                  (staffPinLockEnabled && isScreenLocked) ||
                   isAppPinLocked ||
                   isSubscriptionLocked ||
                   showCustomerDisplayPreview
@@ -4492,6 +4587,7 @@ export default function App() {
               <StaffView
                 employees={employees}
                 activeEmployeeId={activeEmployee?.id ?? null}
+                staffPinLockEnabled={staffPinLockEnabled}
                 branches={extendedModules.branches}
                 maxEmployees={subscription?.maxEmployees ?? 15}
                 onSaveEmployee={handleSaveEmployee}
@@ -4510,7 +4606,10 @@ export default function App() {
                 userEmail={user.email}
                 isOffline={!isEffectiveOnline}
                 settings={storeSettings}
+                staffPinLockEnabled={staffPinLockEnabled}
                 onSaveSettings={handleSaveStoreSettings}
+                onToggleStaffPinLock={handleToggleStaffPinLock}
+                onLockRegister={handleLockScreen}
                 onSecurityUpdated={handleSecurityUpdated}
                 onLockAppNow={handleLockAppNow}
                 t={t}
@@ -4602,31 +4701,39 @@ export default function App() {
         />
       )}
 
-      {!isSubscriptionLocked && !isAppPinLocked && isWorkspaceBootstrapReady && (
-        <StaffPinModal
-          isOpen={showStaffModal}
-          isLocked={isScreenLocked}
-          needsInitialAdminSetup={needsInitialAdminSetup}
-          defaultAdminName={
-            employees.find((e) => e.role === 'admin' && e.isActive)?.name ||
-            (user?.shopName ? `${user.shopName} Owner` : '')
-          }
-          userEmail={user?.email}
-          employees={employees}
-          activeEmployee={activeEmployee}
-          initialTargetEmployeeId={pendingSwitchEmployeeId}
-          shopName={activeStoreName}
-          onVerifyPin={handleVerifyStaffPin}
-          onSetupInitialAdmin={handleSetupInitialAdmin}
-          onLockScreen={handleLockScreen}
-          onClose={() => {
-            setPendingSwitchEmployeeId(null);
-            setShowStaffModal(false);
-          }}
-          onLogout={handleLogout}
-          t={t}
-        />
-      )}
+      {!isSubscriptionLocked &&
+        !isAppPinLocked &&
+        isWorkspaceBootstrapReady &&
+        (staffPinLockEnabled || showStaffModal) && (
+          <StaffPinModal
+            isOpen={showStaffModal}
+            isLocked={staffPinLockEnabled && isScreenLocked}
+            needsInitialAdminSetup={staffPinLockEnabled && needsInitialAdminSetup}
+            defaultAdminName={
+              employees.find((e) => e.role === 'admin' && e.isActive)?.name ||
+              (user?.shopName ? `${user.shopName} Owner` : '')
+            }
+            userEmail={user?.email}
+            employees={employees}
+            activeEmployee={activeEmployee}
+            initialTargetEmployeeId={pendingSwitchEmployeeId}
+            shopName={activeStoreName}
+            onVerifyPin={handleVerifyStaffPin}
+            onSetupInitialAdmin={handleSetupInitialAdmin}
+            onCancelInitialSetup={
+              staffPinLockEnabled && needsInitialAdminSetup
+                ? () => void handleToggleStaffPinLock(false)
+                : undefined
+            }
+            onLockScreen={handleLockScreen}
+            onClose={() => {
+              setPendingSwitchEmployeeId(null);
+              setShowStaffModal(false);
+            }}
+            onLogout={handleLogout}
+            t={t}
+          />
+        )}
 
       {isSubscriptionLocked && subscription && (
         <SubscriptionLockModal

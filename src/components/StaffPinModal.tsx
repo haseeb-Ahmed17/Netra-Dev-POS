@@ -22,6 +22,7 @@ interface StaffPinModalProps {
     phone: string;
     pin: string;
   }) => Promise<{ ok: boolean; error?: string }>;
+  onCancelInitialSetup?: () => void;
   onLockScreen: () => void;
   onClose: () => void;
   onLogout: () => void;
@@ -40,6 +41,7 @@ export function StaffPinModal({
   shopName,
   onVerifyPin,
   onSetupInitialAdmin,
+  onCancelInitialSetup,
   onLockScreen,
   onClose,
   onLogout,
@@ -318,7 +320,18 @@ export function StaffPinModal({
               {setupSaving ? t.loadingWorkspace : t.createAdminSaveBtn}
             </button>
 
-            <div className="pt-3 border-t border-slate-200 flex items-center justify-end">
+            <div className="pt-3 border-t border-slate-200 flex items-center justify-between gap-3">
+              {onCancelInitialSetup ? (
+                <button
+                  type="button"
+                  onClick={onCancelInitialSetup}
+                  className="text-xs font-medium text-slate-600 hover:text-slate-900 cursor-pointer"
+                >
+                  {t.cancelBtn}
+                </button>
+              ) : (
+                <span />
+              )}
               <button
                 type="button"
                 onClick={onLogout}

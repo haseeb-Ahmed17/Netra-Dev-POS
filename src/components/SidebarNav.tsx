@@ -32,6 +32,7 @@ interface SidebarNavProps {
   activeRole: EmployeeRole;
   activeEmployeeName: string;
   isSuperAdmin: boolean;
+  staffPinLockEnabled?: boolean;
   onOpenStaffSwitcher: () => void;
   mobileOpen: boolean;
   onCloseMobile: () => void;
@@ -57,6 +58,7 @@ export function SidebarNav({
   activeRole,
   activeEmployeeName,
   isSuperAdmin,
+  staffPinLockEnabled = false,
   onOpenStaffSwitcher,
   mobileOpen,
   onCloseMobile,
@@ -201,17 +203,34 @@ export function SidebarNav({
         ))}
       </nav>
 
-      {/* Active Staff Switcher Footer */}
+      {/* Active Staff Switcher / Owner Identity Footer */}
       <div className="p-3 border-t border-slate-200 bg-slate-50/60 shrink-0">
-        <button
-          type="button"
-          onClick={() => {
-            onCloseMobile();
-            onOpenStaffSwitcher();
-          }}
-          className="w-full flex items-center justify-between gap-2.5 px-3 py-2.5 bg-white hover:bg-teal-50/60 border border-slate-200 hover:border-teal-200 rounded-lg text-start transition-colors cursor-pointer"
-        >
-          <div className="flex items-center gap-2.5 min-w-0">
+        {staffPinLockEnabled ? (
+          <button
+            type="button"
+            onClick={() => {
+              onCloseMobile();
+              onOpenStaffSwitcher();
+            }}
+            className="w-full flex items-center justify-between gap-2.5 px-3 py-2.5 bg-white hover:bg-teal-50/60 border border-slate-200 hover:border-teal-200 rounded-lg text-start transition-colors cursor-pointer"
+          >
+            <div className="flex items-center gap-2.5 min-w-0">
+              <span className="w-8 h-8 rounded-lg bg-teal-50 border border-teal-200 flex items-center justify-center shrink-0">
+                <UserCheck className="w-4 h-4 text-teal-700" aria-hidden="true" />
+              </span>
+              <div className="min-w-0">
+                <p className="text-xs font-semibold text-slate-900 truncate">
+                  {activeEmployeeName}
+                </p>
+                <p className="text-[11px] text-slate-500 truncate">{roleLabel}</p>
+              </div>
+            </div>
+            <span className="text-[11px] font-semibold text-teal-700 whitespace-nowrap shrink-0">
+              {t.switchStaffBtn}
+            </span>
+          </button>
+        ) : (
+          <div className="w-full flex items-center gap-2.5 px-3 py-2.5 bg-white border border-slate-200 rounded-lg text-start">
             <span className="w-8 h-8 rounded-lg bg-teal-50 border border-teal-200 flex items-center justify-center shrink-0">
               <UserCheck className="w-4 h-4 text-teal-700" aria-hidden="true" />
             </span>
@@ -222,10 +241,7 @@ export function SidebarNav({
               <p className="text-[11px] text-slate-500 truncate">{roleLabel}</p>
             </div>
           </div>
-          <span className="text-[11px] font-semibold text-teal-700 whitespace-nowrap shrink-0">
-            {t.switchStaffBtn}
-          </span>
-        </button>
+        )}
       </div>
     </div>
   );

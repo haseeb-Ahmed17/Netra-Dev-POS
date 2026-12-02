@@ -6476,30 +6476,52 @@ function verifySignedStaffToken(token, expectedUserId) {
     return null;
   }
 }
-async function resolveVerifiedStaffRole(req, user) {
+async function isStaffPinLockEnabledForUser(user) {
+  const client = adminSupabase ?? createUserScopedSupabase(user.jwt);
+  if (!client) return false;
+  try {
+    const { data, error } = await client.from("store_settings").select("staff_pin_lock_enabled").eq("user_id", user.id).maybeSingle();
+    if (error) {
+      return false;
+    }
+    return Boolean(
+      data?.staff_pin_lock_enabled
+    );
+  } catch {
+    return false;
+  }
+}
+async function resolveVerifiedStaffRole(req, user, deps) {
   const token = (req.header("x-staff-session") || "").trim();
-  if (!token) {
-    return { role: null, employeeId: null };
-  }
-  const signed = verifySignedStaffToken(token, user.id);
-  if (signed) {
-    return { role: signed.role, employeeId: signed.empId };
-  }
-  if (adminSupabase) {
-    const { data, error } = await adminSupabase.from("staff_sessions").select("role, employee_id, expires_at").eq("token", token).eq("user_id", user.id).maybeSingle();
-    if (!error && data && new Date(data.expires_at).getTime() > Date.now()) {
-      return { role: data.role, employeeId: data.employee_id };
+  if (token) {
+    if (deps?.verifyTokenOverride) {
+      return deps.verifyTokenOverride(token, user);
+    }
+    const signed = verifySignedStaffToken(token, user.id);
+    if (signed) {
+      return { role: signed.role, employeeId: signed.empId };
+    }
+    if (adminSupabase) {
+      const { data, error } = await adminSupabase.from("staff_sessions").select("role, employee_id, expires_at").eq("token", token).eq("user_id", user.id).maybeSingle();
+      if (!error && data && new Date(data.expires_at).getTime() > Date.now()) {
+        return { role: data.role, employeeId: data.employee_id };
+      }
+      return { role: null, employeeId: null };
+    }
+    const userClient = createUserScopedSupabase(user.jwt, token);
+    if (userClient) {
+      const { data, error } = await userClient.rpc("current_staff_role");
+      if (!error && typeof data === "string" && ["admin", "manager", "cashier"].includes(data)) {
+        return { role: data, employeeId: null };
+      }
     }
     return { role: null, employeeId: null };
   }
-  const userClient = createUserScopedSupabase(user.jwt, token);
-  if (userClient) {
-    const { data, error } = await userClient.rpc("current_staff_role");
-    if (!error && typeof data === "string" && ["admin", "manager", "cashier"].includes(data)) {
-      return { role: data, employeeId: null };
-    }
+  const pinLockEnabled = deps?.checkPinLockEnabled ? await deps.checkPinLockEnabled(user) : await isStaffPinLockEnabledForUser(user);
+  if (pinLockEnabled) {
+    return { role: null, employeeId: null };
   }
-  return { role: null, employeeId: null };
+  return { role: "admin", employeeId: null };
 }
 async function issueFallbackStaffToken(userId, employeeId, role) {
   const expiresMs = Date.now() + 12 * 60 * 60 * 1e3;
@@ -6579,7 +6601,11 @@ function createPosExpressApp(options) {
   app.use(import_express.default.json({ limit: "1mb" }));
   const authenticateReq = options?.authenticateOverride ?? authenticateSupabaseRequest;
   const checkOpAccess = options?.tenantAccessOverride ?? checkTenantOperationalAccess;
-  const resolveStaff = options?.staffRoleOverride ?? resolveVerifiedStaffRole;
+  const checkStaffPinLockEnabled = options?.staffPinLockEnabledOverride ?? isStaffPinLockEnabledForUser;
+  const resolveStaff = options?.staffRoleOverride ?? ((req, user) => resolveVerifiedStaffRole(req, user, {
+    checkPinLockEnabled: checkStaffPinLockEnabled,
+    verifyTokenOverride: options?.staffTokenVerifyOverride
+  }));
   app.get("/api/health", (_req, res) => {
     const aiConfig = resolveAiAssistantConfig(options?.aiEnv);
     res.json({
@@ -7197,6 +7223,75 @@ function createPosExpressApp(options) {
       error: result.error || "Invalid or inactive staff PIN."
     });
   });
+  app.post("/api/staff/owner-session", async (req, res) => {
+    const user = await authenticateReq(req);
+    if (!user) {
+      return res.status(401).json({ ok: false, error: "Authentication required." });
+    }
+    const opAccess = await checkOpAccess(user);
+    if (!opAccess.allowed) {
+      return res.status(403).json({
+        ok: false,
+        error: opAccess.status === "suspended" ? "This store subscription is currently suspended. POS access is paused while all shop records remain preserved." : "This store account is blocked. Contact platform support while your shop records remain preserved."
+      });
+    }
+    const pinLockEnabled = await checkStaffPinLockEnabled(user);
+    if (pinLockEnabled) {
+      return res.status(403).json({
+        ok: false,
+        error: "Staff PIN lock is enabled for this store. Unlock with your 4-digit staff PIN."
+      });
+    }
+    if (options?.ownerStaffSessionIssueOverride) {
+      const issuedOverride = await options.ownerStaffSessionIssueOverride(user);
+      return res.json({ ok: true, session: issuedOverride });
+    }
+    const userClient = createUserScopedSupabase(user.jwt);
+    const dbClient = adminSupabase ?? userClient;
+    if (!dbClient) {
+      const expiresAt = new Date(Date.now() + 12 * 60 * 60 * 1e3).toISOString();
+      const signedToken = signStaffToken({
+        uid: user.id,
+        empId: `${user.id.slice(0, 8)}-owner`,
+        role: "admin",
+        exp: Date.now() + 12 * 60 * 60 * 1e3
+      });
+      return res.json({
+        ok: true,
+        session: {
+          token: signedToken,
+          employeeId: `${user.id.slice(0, 8)}-owner`,
+          role: "admin",
+          expiresAt,
+          signedToken
+        }
+      });
+    }
+    const empLookup = await selectEmployeesWithSchemaFallback(dbClient, user.id, {
+      activeOnly: true
+    });
+    if (empLookup.error) {
+      return res.status(500).json({ ok: false, error: empLookup.error.message });
+    }
+    const activeAdminRow = empLookup.rows.find(
+      (r) => normalizeEmployeeRole(r.role) === "admin"
+    );
+    if (!activeAdminRow) {
+      return res.json({ ok: true, session: null });
+    }
+    const empId = String(activeAdminRow.id);
+    const issued = await issueFallbackStaffToken(user.id, empId, "admin");
+    return res.json({
+      ok: true,
+      session: {
+        token: issued.token,
+        employeeId: empId,
+        role: "admin",
+        expiresAt: issued.expiresAt,
+        signedToken: issued.signedToken
+      }
+    });
+  });
   app.post("/api/staff/save-employee", async (req, res) => {
     const user = await authenticateSupabaseRequest(req);
     if (!user) {
@@ -7237,7 +7332,8 @@ function createPosExpressApp(options) {
     if (!error) {
       return res.json(data || { ok: true });
     }
-    if (!isRpcMissingError(error.message)) {
+    const allowUnlockedOwnerFallback = error.code === "42501" && !staffToken && !await isStaffPinLockEnabledForUser(user) && Boolean(adminSupabase);
+    if (!isRpcMissingError(error.message) && !allowUnlockedOwnerFallback) {
       const status = error.code === "42501" ? 403 : error.code === "23505" ? 409 : 400;
       return res.status(status).json({ error: error.message });
     }
@@ -7330,7 +7426,8 @@ function createPosExpressApp(options) {
     if (!error) {
       return res.json(data || { ok: true });
     }
-    if (!isRpcMissingError(error.message)) {
+    const allowUnlockedOwnerDeleteFallback = error.code === "42501" && !staffToken && !await isStaffPinLockEnabledForUser(user) && Boolean(adminSupabase);
+    if (!isRpcMissingError(error.message) && !allowUnlockedOwnerDeleteFallback) {
       const status = error.code === "42501" ? 403 : 400;
       return res.status(status).json({ error: error.message });
     }
@@ -7346,11 +7443,11 @@ function createPosExpressApp(options) {
     return res.json({ ok: true });
   });
   app.post("/api/rbac/authorize", async (req, res) => {
-    const user = await authenticateSupabaseRequest(req);
+    const user = await authenticateReq(req);
     if (!user) {
       return res.status(401).json({ allowed: false, error: "Authentication required." });
     }
-    const opAccess = await checkTenantOperationalAccess(user);
+    const opAccess = await checkOpAccess(user);
     if (!opAccess.allowed) {
       return res.status(403).json({
         allowed: false,
@@ -7361,7 +7458,7 @@ function createPosExpressApp(options) {
     if (!action) {
       return res.status(400).json({ allowed: false, error: "Action parameter is required." });
     }
-    const staff = await resolveVerifiedStaffRole(req, user);
+    const staff = await resolveStaff(req, user);
     if (!staff.role) {
       return res.status(401).json({
         allowed: false,
@@ -7378,11 +7475,11 @@ function createPosExpressApp(options) {
     return res.json({ allowed: true, role: staff.role, employeeId: staff.employeeId });
   });
   app.post("/api/whatsapp/send", async (req, res) => {
-    const user = await authenticateSupabaseRequest(req);
+    const user = await authenticateReq(req);
     if (!user) {
       return res.status(401).json({ delivered: false, configured: false, error: "Authentication required." });
     }
-    const opAccess = await checkTenantOperationalAccess(user);
+    const opAccess = await checkOpAccess(user);
     if (!opAccess.allowed) {
       return res.status(403).json({
         delivered: false,
@@ -7390,7 +7487,7 @@ function createPosExpressApp(options) {
         error: "Store access is suspended or blocked."
       });
     }
-    const staff = await resolveVerifiedStaffRole(req, user);
+    const staff = await resolveStaff(req, user);
     if (!staff.role) {
       return res.status(401).json({
         delivered: false,

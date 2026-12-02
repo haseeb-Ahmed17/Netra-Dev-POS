@@ -828,6 +828,10 @@ export interface TranslationStrings {
   secStatusDisabled: string;
   secLastVerifiedLabel: string;
   secOfflineUnavailableNote: string;
+  secStaffPinSectionTitle: string;
+  secStaffPinSectionDesc: string;
+  secEnableStaffPinBtn: string;
+  secDisableStaffPinBtn: string;
 }
 
 export const TRANSLATIONS: Record<Language, TranslationStrings> = {
@@ -1641,6 +1645,10 @@ export const TRANSLATIONS: Record<Language, TranslationStrings> = {
     secStatusDisabled: 'Disabled',
     secLastVerifiedLabel: 'Last Security Verification',
     secOfflineUnavailableNote: 'Changing App PIN settings requires an active internet connection.',
+    secStaffPinSectionTitle: 'Optional Staff PIN / Register Lock',
+    secStaffPinSectionDesc: 'When disabled (default), email & password sign-in opens the POS directly without 4-digit PIN prompts. Enable only if you want register lock screens and cashier PIN switching.',
+    secEnableStaffPinBtn: 'Enable Staff PIN Lock',
+    secDisableStaffPinBtn: 'Disable Staff PIN Lock',
   },
   ur: {
     brandName: 'خاص ریٹیل',
@@ -2452,6 +2460,10 @@ export const TRANSLATIONS: Record<Language, TranslationStrings> = {
     secStatusDisabled: 'غیر فعال',
     secLastVerifiedLabel: 'آخری سیکیورٹی تصدیق',
     secOfflineUnavailableNote: 'ایپ PIN تبدیل کرنے کے لیے انٹرنیٹ کنکشن ضروری ہے۔',
+    secStaffPinSectionTitle: 'اختیاری اسٹاف PIN / رجسٹر لاک',
+    secStaffPinSectionDesc: 'غیر فعال ہونے پر (ڈیفالٹ)، ای میل اور پاس ورڈ سے لاگ ان کرنے پر بغیر کسی 4 ہندسوں کے PIN اسکرین کے براہِ راست POS کھلتا ہے۔ صرف اس وقت فعال کریں جب آپ رجسٹر لاک یا کیشیئر سوئچنگ چاہتے ہوں۔',
+    secEnableStaffPinBtn: 'اسٹاف PIN لاک فعال کریں',
+    secDisableStaffPinBtn: 'اسٹاف PIN لاک بند کریں',
   },
 };
 

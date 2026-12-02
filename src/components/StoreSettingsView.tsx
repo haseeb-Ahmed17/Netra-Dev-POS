@@ -19,7 +19,10 @@ interface StoreSettingsViewProps {
   userEmail?: string;
   isOffline?: boolean;
   settings: StoreSettings;
+  staffPinLockEnabled?: boolean;
   onSaveSettings: (settings: StoreSettings) => void;
+  onToggleStaffPinLock?: (enabled: boolean) => void | Promise<void>;
+  onLockRegister?: () => void;
   onSecurityUpdated?: (summary: AccountSecuritySettingsSummary) => void;
   onLockAppNow?: () => void;
   t: TranslationStrings;
@@ -30,7 +33,10 @@ export function StoreSettingsView({
   userEmail = '',
   isOffline = false,
   settings,
+  staffPinLockEnabled,
   onSaveSettings,
+  onToggleStaffPinLock,
+  onLockRegister,
   onSecurityUpdated,
   onLockAppNow,
   t,
@@ -59,6 +65,7 @@ export function StoreSettingsView({
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     const cleaned: StoreSettings = {
+      ...settings,
       storeName: form.storeName.trim() || 'Khaas Retail',
       phone: form.phone.trim(),
       address: form.address.trim(),
@@ -79,6 +86,7 @@ export function StoreSettingsView({
       whatsappAutoReceipts: Boolean(form.whatsappAutoReceipts),
       whatsappTemplateReceipt: (form.whatsappTemplateReceipt ?? '').trim() || undefined,
       whatsappTemplateReminder: (form.whatsappTemplateReminder ?? '').trim() || undefined,
+      staffPinLockEnabled: Boolean(form.staffPinLockEnabled ?? settings.staffPinLockEnabled),
     };
     onSaveSettings(cleaned);
     setSavedToast(true);
@@ -566,6 +574,9 @@ export function StoreSettingsView({
           userId={userId}
           userEmail={userEmail}
           isOffline={isOffline}
+          staffPinLockEnabled={Boolean(staffPinLockEnabled ?? settings.staffPinLockEnabled)}
+          onToggleStaffPinLock={onToggleStaffPinLock}
+          onLockRegister={onLockRegister}
           onSecurityUpdated={onSecurityUpdated}
           onLockAppNow={onLockAppNow}
           t={t}

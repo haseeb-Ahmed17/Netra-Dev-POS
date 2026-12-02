@@ -389,6 +389,7 @@ export interface StoreSettings {
   codEnabled?: boolean;
   whatsappPhoneNumberId?: string;
   onlinePaymentEnabled?: boolean;
+  staffPinLockEnabled?: boolean;
 }
 
 // Phase 4 (existing) & Phase 11: Offline Queue & Sync History
