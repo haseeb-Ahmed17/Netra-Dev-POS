@@ -242,6 +242,12 @@ export interface TranslationStrings {
   cloudSyncSqlBtn: string;
   cloudSyncModalTitle: string;
   cloudSyncModalDesc: string;
+  cloudSyncProductsModalTitle: string;
+  cloudSyncProductsModalDesc: string;
+  cloudSyncOrdersModalTitle: string;
+  cloudSyncOrdersModalDesc: string;
+  cloudSyncStaffPinModalTitle: string;
+  cloudSyncStaffPinModalDesc: string;
   copySqlBtn: string;
   copiedSqlBtn: string;
 
@@ -1071,6 +1077,15 @@ export const TRANSLATIONS: Record<Language, TranslationStrings> = {
     cloudSyncModalTitle: 'Supabase SQL Setup & Permissions',
     cloudSyncModalDesc:
       'Copy and run this SQL in your Supabase Project → SQL Editor to grant table permissions, enable Row Level Security, and create the product-images storage bucket.',
+    cloudSyncProductsModalTitle: 'Products Sync SQL Fix (qr_code & Optional Fields)',
+    cloudSyncProductsModalDesc:
+      'Copy and run this additive, non-destructive SQL in your Supabase Project → SQL Editor to normalize optional product fields (such as qr_code) without modifying or deleting existing shop or inventory data.',
+    cloudSyncOrdersModalTitle: 'Orders Sync SQL Fix (Optional Fields Normalization)',
+    cloudSyncOrdersModalDesc:
+      'Copy and run this additive, non-destructive SQL in your Supabase Project → SQL Editor to normalize optional order columns without altering existing sales records.',
+    cloudSyncStaffPinModalTitle: 'Optional Staff PIN Lock SQL Migration',
+    cloudSyncStaffPinModalDesc:
+      'Copy and run this additive SQL in your Supabase Project → SQL Editor to add the optional staff_pin_lock_enabled setting safely.',
     copySqlBtn: 'Copy SQL',
     copiedSqlBtn: 'Copied!',
 
@@ -1886,6 +1901,15 @@ export const TRANSLATIONS: Record<Language, TranslationStrings> = {
     cloudSyncModalTitle: 'Supabase SQL سیٹ اپ اور پرمیشنز',
     cloudSyncModalDesc:
       'ٹیبل پرمیشنز، RLS پالیسیز اور product-images اسٹوریج بکٹ بنانے کے لیے یہ SQL اپنے Supabase SQL Editor میں چلائیں۔',
+    cloudSyncProductsModalTitle: 'پراڈکٹس سنک SQL حل (qr_code اور اختیاری کالمز)',
+    cloudSyncProductsModalDesc:
+      'موجودہ دکان، مصنوعات یا اسٹاک کے ڈیٹا کو تبدیل یا حذف کیے بغیر qr_code اور دیگر اختیاری پراڈکٹ کالمز کو درست کرنے کے لیے یہ محفوظ SQL اپنے Supabase SQL Editor میں چلائیں۔',
+    cloudSyncOrdersModalTitle: 'آرڈرز سنک SQL حل',
+    cloudSyncOrdersModalDesc:
+      'موجودہ فروخت کے ریکارڈ کو متاثر کیے بغیر آرڈرز کے اختیاری کالمز کو نارملائز کرنے کے لیے یہ محفوظ SQL چلائیں۔',
+    cloudSyncStaffPinModalTitle: 'اختیاری اسٹاف PIN لاک SQL مائیگریشن',
+    cloudSyncStaffPinModalDesc:
+      'staff_pin_lock_enabled سیٹنگ شامل کرنے کے لیے یہ محفوظ SQL اپنے Supabase SQL Editor میں چلائیں۔',
     copySqlBtn: 'SQL کاپی کریں',
     copiedSqlBtn: 'کاپی ہو گیا!',
 

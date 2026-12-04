@@ -1,6 +1,10 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { AlertTriangle, Check, Copy, Database, RefreshCw, X } from 'lucide-react';
 import schemaSql from '../../supabase/schema.sql?raw';
+import productsFixSql from '../../supabase/migrations/20261204_products_sync_null_normalization.sql?raw';
+import ordersFixSql from '../../supabase/migrations/20261202_orders_sync_null_normalization.sql?raw';
+import staffPinFixSql from '../../supabase/migrations/20261203_optional_staff_pin_lock.sql?raw';
+import { resolveCloudSyncSqlFix } from '../lib/cloudSyncSqlFix';
 import type { TranslationStrings } from '../i18n';
 
 interface CloudSyncBannerProps {
@@ -19,9 +23,38 @@ export function CloudSyncBanner({
   const [showModal, setShowModal] = useState(false);
   const [copied, setCopied] = useState(false);
 
+  const activeSqlFix = useMemo(
+    () =>
+      resolveCloudSyncSqlFix(error, {
+        schemaSql,
+        productsFixSql,
+        ordersFixSql,
+        staffPinFixSql,
+      }),
+    [error]
+  );
+
+  const modalTitle =
+    activeSqlFix.kind === 'products_null_fix'
+      ? t.cloudSyncProductsModalTitle
+      : activeSqlFix.kind === 'orders_null_fix'
+      ? t.cloudSyncOrdersModalTitle
+      : activeSqlFix.kind === 'staff_pin_lock_fix'
+      ? t.cloudSyncStaffPinModalTitle
+      : t.cloudSyncModalTitle;
+
+  const modalDesc =
+    activeSqlFix.kind === 'products_null_fix'
+      ? t.cloudSyncProductsModalDesc
+      : activeSqlFix.kind === 'orders_null_fix'
+      ? t.cloudSyncOrdersModalDesc
+      : activeSqlFix.kind === 'staff_pin_lock_fix'
+      ? t.cloudSyncStaffPinModalDesc
+      : t.cloudSyncModalDesc;
+
   const handleCopySql = async () => {
     try {
-      await navigator.clipboard.writeText(schemaSql);
+      await navigator.clipboard.writeText(activeSqlFix.sql);
       setCopied(true);
       setTimeout(() => setCopied(false), 2000);
     } catch {
@@ -87,7 +120,7 @@ export function CloudSyncBanner({
                 id="cloud-sync-modal-title"
                 className="text-base font-bold text-slate-900"
               >
-                {t.cloudSyncModalTitle}
+                {modalTitle}
               </h2>
               <button
                 type="button"
@@ -101,12 +134,16 @@ export function CloudSyncBanner({
 
             <div className="p-5 space-y-4">
               <p className="text-xs text-slate-600 leading-relaxed">
-                {t.cloudSyncModalDesc}
+                {modalDesc}
               </p>
+
+              <div className="text-[11px] font-mono text-slate-500" dir="ltr">
+                {activeSqlFix.migrationName}
+              </div>
 
               <div className="relative" dir="ltr">
                 <pre className="bg-slate-900 text-slate-100 rounded-lg p-4 text-[11px] font-mono overflow-x-auto max-h-80 leading-relaxed">
-                  {schemaSql}
+                  {activeSqlFix.sql}
                 </pre>
               </div>
             </div>

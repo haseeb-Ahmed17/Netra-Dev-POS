@@ -1709,24 +1709,33 @@ function mapProductFromRow(row: Record<string, unknown>): Product {
   };
 }
 
-function mapProductToRow(
+export function mapProductToRow(
   product: Product,
   userId: string,
   schemaTier: 'dual_unit' | 'extended' | 'selling_unit' | 'core' = 'dual_unit'
 ) {
+  const safeFiniteNumber = (value: unknown, fallback = 0): number => {
+    const parsed = Number(value);
+    return Number.isFinite(parsed) ? Math.max(0, parsed) : fallback;
+  };
+  const safeNonNullText = (value: unknown, trim = false): string => {
+    if (typeof value !== 'string') return '';
+    return trim ? value.trim() : value;
+  };
+
   const base = {
     id: product.id,
     user_id: userId,
-    sku: product.sku,
-    barcode: product.barcode,
-    name_en: product.nameEn,
-    name_ur: product.nameUr,
+    sku: safeNonNullText(product.sku, true),
+    barcode: safeNonNullText(product.barcode, true),
+    name_en: safeNonNullText(product.nameEn),
+    name_ur: safeNonNullText(product.nameUr),
     category: product.category,
-    price: product.price,
-    cost_price: product.cost,
-    tax_rate: product.taxRate,
-    stock: roundQuantity(product.stock),
-    image_url: product.image,
+    price: safeFiniteNumber(product.price, 0),
+    cost_price: safeFiniteNumber(product.cost, 0),
+    tax_rate: safeFiniteNumber(product.taxRate, 0),
+    stock: roundQuantity(safeFiniteNumber(product.stock, 0)),
+    image_url: safeNonNullText(product.image),
   };
   if (schemaTier === 'core') return base;
   const withUnit = {
@@ -1736,16 +1745,25 @@ function mapProductToRow(
   if (schemaTier === 'selling_unit') return withUnit;
   const withExtended = {
     ...withUnit,
-    qr_code: product.qrCode ?? null,
-    brand: product.brand ?? null,
-    variant: product.variant ?? null,
-    wholesale_price: product.wholesalePrice ?? null,
-    min_stock: product.minStock ?? 5,
-    reorder_level: product.reorderLevel ?? 10,
-    batch_number: product.batchNumber ?? null,
-    expiry_date: product.expiryDate || null,
-    branch_id: product.branchId ?? null,
-    branch_stock: product.branchStock ?? null,
+    qr_code: safeNonNullText(product.qrCode, true),
+    brand: safeNonNullText(product.brand, true),
+    variant: safeNonNullText(product.variant, true),
+    wholesale_price: safeFiniteNumber(product.wholesalePrice, 0),
+    min_stock: roundQuantity(safeFiniteNumber(product.minStock, 5)),
+    reorder_level: roundQuantity(safeFiniteNumber(product.reorderLevel, 10)),
+    batch_number: safeNonNullText(product.batchNumber, true),
+    expiry_date:
+      typeof product.expiryDate === 'string' && product.expiryDate.trim()
+        ? product.expiryDate.trim().slice(0, 10)
+        : null,
+    branch_id:
+      typeof product.branchId === 'string' && product.branchId.trim()
+        ? product.branchId.trim()
+        : null,
+    branch_stock:
+      product.branchStock && typeof product.branchStock === 'object'
+        ? product.branchStock
+        : {},
   };
   if (schemaTier === 'extended') return withExtended;
   return {
@@ -2214,8 +2232,8 @@ function mapUdhaarCustomerToRow(
   if (!includeExtended) return base;
   return {
     ...base,
-    credit_limit: customer.creditLimit ?? null,
-    discount_percent: customer.discountPercent ?? null,
+    credit_limit: customer.creditLimit ?? 0,
+    discount_percent: customer.discountPercent ?? 0,
     whatsapp_opt_in: customer.whatsappOptIn !== false,
   };
 }
@@ -2421,16 +2439,16 @@ function mapCustomerToRow(
     id: customer.id,
     user_id: userId,
     name: customer.name,
-    phone: customer.phone,
-    address: customer.address,
+    phone: customer.phone ?? '',
+    address: customer.address ?? '',
     balance: Math.max(0, customer.balance),
     created_at: customer.createdAt,
   };
   if (!includeExtended) return base;
   return {
     ...base,
-    credit_limit: customer.creditLimit ?? null,
-    discount_percent: customer.discountPercent ?? null,
+    credit_limit: customer.creditLimit ?? 0,
+    discount_percent: customer.discountPercent ?? 0,
     due_date: customer.dueDate || null,
     reminder_schedule: customer.reminderSchedule ?? 'none',
     notes: customer.notes ?? '',
@@ -2674,7 +2692,7 @@ function mapExpenseToRow(
     title: expense.title,
     category: expense.category,
     amount: Math.max(0, expense.amount),
-    notes: expense.notes,
+    notes: expense.notes ?? '',
     expense_date: expense.expenseDate,
     created_at: expense.createdAt,
   };
@@ -2686,7 +2704,7 @@ function mapExpenseToRow(
     recurrence_interval: expense.recurrenceInterval ?? null,
     next_due_date: expense.nextDueDate || null,
     approval_status: expense.approvalStatus ?? 'approved',
-    approved_by: expense.approvedBy ?? null,
+    approved_by: expense.approvedBy ?? '',
     paid_from_drawer: Boolean(expense.paidFromDrawer),
   };
 }
@@ -4178,13 +4196,13 @@ async function insertPurchasesCompat(
     id: p.id,
     user_id: userId,
     vendor_id: p.vendorId,
-    vendor_name: p.vendorName,
-    invoice_number: p.invoiceNumber,
-    total_amount: p.totalAmount,
-    paid_amount: p.paidAmount,
-    balance_due: p.balanceDue,
-    note: p.note,
-    notes: p.note,
+    vendor_name: p.vendorName ?? '',
+    invoice_number: p.invoiceNumber ?? '',
+    total_amount: p.totalAmount ?? 0,
+    paid_amount: p.paidAmount ?? 0,
+    balance_due: p.balanceDue ?? 0,
+    note: p.note ?? '',
+    notes: p.note ?? '',
     status: p.status ?? 'received',
     branch_id: p.branchId ?? null,
     returned_amount: p.returnedAmount ?? 0,
@@ -4229,13 +4247,13 @@ async function insertPurchaseItemsCompat(
     user_id: userId,
     purchase_id: item.purchaseId,
     product_id: item.productId,
-    product_name: item.productName,
-    sku: item.sku,
+    product_name: item.productName ?? '',
+    sku: item.sku ?? '',
     selling_unit: normalizeSellingUnit(item.sellingUnit),
     quantity: roundQuantity(item.quantity),
-    unit_cost: item.unitCost,
-    cost_price: item.unitCost,
-    line_total: item.lineTotal,
+    unit_cost: item.unitCost ?? 0,
+    cost_price: item.unitCost ?? 0,
+    line_total: item.lineTotal ?? 0,
     batch_number: item.batchNumber ?? null,
     expiry_date: item.expiryDate || null,
   }));
@@ -4265,7 +4283,7 @@ async function insertAdjustmentsCompat(
       product_id: a.productId,
       adjustment_type: a.adjustmentType,
       quantity_change: roundQuantity(a.quantityChange),
-      reason: a.reason,
+      reason: a.reason ?? '',
       created_at: a.createdAt,
     }));
 
@@ -4280,16 +4298,16 @@ async function insertAdjustmentsCompat(
     id: a.id,
     user_id: userId,
     product_id: a.productId,
-    product_name: a.productName,
-    sku: a.sku,
+    product_name: a.productName ?? '',
+    sku: a.sku ?? '',
     selling_unit: normalizeSellingUnit(a.sellingUnit),
     branch_id: a.branchId ?? null,
     adjustment_type: a.adjustmentType,
     quantity_change: roundQuantity(a.quantityChange),
     previous_stock: roundQuantity(a.previousStock),
     new_stock: roundQuantity(a.newStock),
-    reason: a.reason,
-    actor_name: a.actorName ?? null,
+    reason: a.reason ?? '',
+    actor_name: a.actorName ?? '',
     created_at: a.createdAt,
   }));
 
