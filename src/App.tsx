@@ -140,6 +140,7 @@ import {
 } from './lib/supabaseClient';
 import {
   addProductToDualCart,
+  applyProductStockDelta,
   buildOrderLineItemsFromCart,
   computeReturnAllocationForOrder,
   removeDualCartItem,
@@ -1772,22 +1773,7 @@ export default function App() {
     const updatedProducts = products.map((prod) => {
       const delta = netDeltaByProduct.get(prod.id);
       if (!delta) return prod;
-      const nextStock = Math.max(0, roundQuantity(prod.stock + delta));
-      const nextBranchStock =
-        activeBranch && prod.branchStock
-          ? {
-              ...prod.branchStock,
-              [activeBranch.id]: Math.max(
-                0,
-                roundQuantity((prod.branchStock[activeBranch.id] ?? prod.stock) + delta)
-              ),
-            }
-          : prod.branchStock;
-      return {
-        ...prod,
-        stock: nextStock,
-        branchStock: nextBranchStock,
-      };
+      return applyProductStockDelta(prod, delta, activeBranch?.id);
     });
 
     let newUdhaarEntry: UdhaarEntry | undefined;
@@ -1926,7 +1912,7 @@ export default function App() {
     items,
     reason,
   }: ReturnRequestPayload) => {
-    if (!user) return;
+    if (!user || !guardAction('orders.return')) return;
     const targetOrder = orders.find((o) => o.id === orderId);
     if (!targetOrder) return;
 
@@ -2007,14 +1993,12 @@ export default function App() {
 
     const restockedProducts: Product[] = [];
     const restockDeltas: { productId: string; delta: number }[] = [];
+    const targetBranchId = targetOrder.branchId ?? activeBranch?.id;
     const updatedProducts = products.map((prod) => {
       const addBackQty = appliedQtyMap.get(prod.id) ?? 0;
       if (addBackQty <= 0) return prod;
       restockDeltas.push({ productId: prod.id, delta: addBackQty });
-      const nextProd = {
-        ...prod,
-        stock: roundQuantity(prod.stock + addBackQty),
-      };
+      const nextProd = applyProductStockDelta(prod, addBackQty, targetBranchId);
       restockedProducts.push(nextProd);
       return nextProd;
     });
@@ -2095,10 +2079,11 @@ export default function App() {
     }
 
     const restockedProducts: Product[] = [];
+    const cancelBranchId = targetOrder.branchId ?? activeBranch?.id;
     const updatedProducts = products.map((p) => {
       const addBack = restockMap.get(p.id) ?? 0;
       if (addBack <= 0) return p;
-      const next = { ...p, stock: roundQuantity(p.stock + addBack) };
+      const next = applyProductStockDelta(p, addBack, cancelBranchId);
       restockedProducts.push(next);
       return next;
     });
@@ -2175,22 +2160,15 @@ export default function App() {
   // Stock Management Handlers
   const handleAdjustStock = (productId: string, delta: number) => {
     if (!user || !guardAction('inventory.write')) return;
-    let updatedTarget: Product | null = null;
+    const target = products.find((prod) => prod.id === productId);
+    if (!target) return;
+    const updatedTarget = applyProductStockDelta(target, delta, activeBranch?.id);
     setProducts((prev) =>
-      prev.map((prod) => {
-        if (prod.id !== productId) return prod;
-        updatedTarget = {
-          ...prod,
-          stock: Math.max(0, roundQuantity(prod.stock + delta)),
-        };
-        return updatedTarget;
-      })
+      prev.map((prod) => (prod.id === productId ? updatedTarget : prod))
     );
-    if (updatedTarget) {
-      upsertProductRecord(user.id, updatedTarget).then((syncErr) => {
-        if (syncErr) setCloudSyncError(syncErr);
-      });
-    }
+    upsertProductRecord(user.id, updatedTarget).then((syncErr) => {
+      if (syncErr) setCloudSyncError(syncErr);
+    });
   };
 
   const handleAddProduct = (newProd: Omit<Product, 'id'>) => {
@@ -2350,28 +2328,25 @@ export default function App() {
     if (!user || ids.length === 0 || !guardAction('inventory.write')) return;
     const idSet = new Set(ids);
     const modified: Product[] = [];
-    setProducts((prev) =>
-      prev.map((p) => {
-        if (!idSet.has(p.id)) return p;
-        const next: Product = {
-          ...p,
-          ...patch,
-          stock: patch.stock !== undefined ? Math.max(0, roundQuantity(patch.stock)) : p.stock,
-        };
-        modified.push(next);
-        return next;
-      })
-    );
+    for (const p of products) {
+      if (!idSet.has(p.id)) continue;
+      modified.push({
+        ...p,
+        ...patch,
+        stock: patch.stock !== undefined ? Math.max(0, roundQuantity(patch.stock)) : p.stock,
+      });
+    }
+    if (modified.length === 0) return;
+    const modifiedById = new Map(modified.map((m) => [m.id, m]));
+    setProducts((prev) => prev.map((p) => modifiedById.get(p.id) ?? p));
     recordAudit(
       'price_change',
       `Bulk updated ${modified.length} product(s)`,
       Object.keys(patch).join(', ')
     );
-    if (modified.length > 0) {
-      bulkUpsertProductsRecord(user.id, modified).then((syncErr) => {
-        if (syncErr) setCloudSyncError(syncErr);
-      });
-    }
+    bulkUpsertProductsRecord(user.id, modified).then((syncErr) => {
+      if (syncErr) setCloudSyncError(syncErr);
+    });
   };
 
   // Udhaar / Khata Handlers
@@ -2643,11 +2618,11 @@ export default function App() {
       const addedQty = qtyByProd.get(prod.id);
       if (!addedQty) return prod;
       const latestCost = costByProd.get(prod.id) ?? prod.cost;
+      const nextWithStock = shouldReceiveStockNow
+        ? applyProductStockDelta(prod, addedQty, activeBranch?.id)
+        : prod;
       return {
-        ...prod,
-        stock: shouldReceiveStockNow
-          ? roundQuantity(prod.stock + addedQty)
-          : prod.stock,
+        ...nextWithStock,
         cost: latestCost,
         batchNumber: batchByProd.get(prod.id) ?? prod.batchNumber,
         expiryDate: expiryByProd.get(prod.id) ?? prod.expiryDate,
@@ -2714,7 +2689,7 @@ export default function App() {
       modifiedProducts = products.map((p) => {
         const added = qtyMap.get(p.id);
         if (!added) return p;
-        return { ...p, stock: roundQuantity(p.stock + added) };
+        return applyProductStockDelta(p, added, target.branchId ?? activeBranch?.id);
       });
       setProducts(modifiedProducts);
     }
@@ -2778,7 +2753,7 @@ export default function App() {
     const updatedProducts = products.map((p) => {
       const sub = deductMap.get(p.id) ?? 0;
       if (sub <= 0) return p;
-      return { ...p, stock: Math.max(0, roundQuantity(p.stock - sub)) };
+      return applyProductStockDelta(p, -sub, target.branchId ?? activeBranch?.id);
     });
 
     const targetVendor = vendors.find((v) => v.id === target.vendorId);
@@ -2863,10 +2838,11 @@ export default function App() {
     const newStock = Math.max(0, roundQuantity(previousStock + quantityChange));
     const actualDelta = roundQuantity(newStock - previousStock);
 
-    const updatedProduct: Product = {
-      ...product,
-      stock: newStock,
-    };
+    const updatedProduct = applyProductStockDelta(
+      product,
+      actualDelta,
+      activeBranch?.id
+    );
 
     const adjustment: InventoryAdjustment = {
       id: generateUuid(),
@@ -3439,7 +3415,9 @@ export default function App() {
         target.items.some((it) => it.productId === p.id)
       );
       if (changed.length > 0) {
-        void bulkUpsertProductsRecord(user.id, changed);
+        bulkUpsertProductsRecord(user.id, changed).then((syncErr) => {
+          if (syncErr) setCloudSyncError(syncErr);
+        });
       }
     }
 

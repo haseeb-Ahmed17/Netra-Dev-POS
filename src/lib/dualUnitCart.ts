@@ -756,3 +756,26 @@ export function computeReturnAllocationForOrder(
     returnedTax,
   };
 }
+
+export function applyProductStockDelta(
+  product: Product,
+  delta: number,
+  branchId?: string
+): Product {
+  const nextStock = Math.max(0, roundQuantity(product.stock + delta));
+  const nextBranchStock =
+    branchId && product.branchStock
+      ? {
+          ...product.branchStock,
+          [branchId]: Math.max(
+            0,
+            roundQuantity((product.branchStock[branchId] ?? product.stock) + delta)
+          ),
+        }
+      : product.branchStock;
+  return {
+    ...product,
+    stock: nextStock,
+    branchStock: nextBranchStock,
+  };
+}
