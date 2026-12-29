@@ -143,6 +143,37 @@ const ACTION_REQUIRED_ROLES: Record<RoleAction, EmployeeRole[]> = {
   'ai.assist': ['admin', 'manager', 'cashier'],
 };
 
+export const ADMIN_ONLY_ACTIONS: readonly RoleAction[] = [
+  'staff.manage',
+  'backup.manage',
+  'workspace.reset',
+  'settings.write',
+  'storefront.manage',
+  'integrations.manage',
+  'customers.delete',
+  'branches.manage',
+];
+
+export const ALLOWED_CUSTOM_PERMISSIONS: readonly RoleAction[] = ALL_ROLE_ACTIONS.filter(
+  (action) => !ADMIN_ONLY_ACTIONS.includes(action)
+);
+
+const ALLOWED_CUSTOM_PERMISSION_SET = new Set<string>(ALLOWED_CUSTOM_PERMISSIONS);
+
+export function sanitizeCustomPermissions(raw: unknown): RoleAction[] {
+  if (!Array.isArray(raw)) return [];
+  const unique = new Set<RoleAction>();
+  for (const item of raw) {
+    if (typeof item === 'string') {
+      const normalized = item.trim();
+      if (ALLOWED_CUSTOM_PERMISSION_SET.has(normalized)) {
+        unique.add(normalized as RoleAction);
+      }
+    }
+  }
+  return Array.from(unique);
+}
+
 export function getRequiredRolesForAction(action: RoleAction): EmployeeRole[] {
   return ACTION_REQUIRED_ROLES[action];
 }
@@ -156,18 +187,9 @@ export function hasRolePermission(
   if (role === 'admin') return true;
   if (Array.isArray(customPermissions) && customPermissions.length > 0) {
     // Custom permission overrides allow granting extra safe operational actions
-    // while keeping critical system actions (staff.manage, backup.manage, workspace.reset, settings.write) admin-only.
-    const adminOnlyActions: RoleAction[] = [
-      'staff.manage',
-      'backup.manage',
-      'workspace.reset',
-      'settings.write',
-      'storefront.manage',
-      'integrations.manage',
-      'customers.delete',
-      'branches.manage',
-    ];
-    if (!adminOnlyActions.includes(action) && customPermissions.includes(action)) {
+    // while keeping critical system actions strictly admin-only.
+    const safeOverrides = sanitizeCustomPermissions(customPermissions);
+    if (!ADMIN_ONLY_ACTIONS.includes(action) && safeOverrides.includes(action)) {
       return true;
     }
   }

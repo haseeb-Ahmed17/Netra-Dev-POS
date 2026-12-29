@@ -16,6 +16,8 @@ interface AuthViewProps {
   onToggleLanguage: () => void;
   onSignIn: (email: string, password: string) => Promise<void>;
   onSignUp: (email: string, password: string, shopName: string) => Promise<void>;
+  onTryDemo?: () => Promise<void> | void;
+  onRequestPasswordReset?: (email: string) => Promise<{ ok: boolean; message: string }>;
   t: TranslationStrings;
 }
 
@@ -24,13 +26,16 @@ export function AuthView({
   onToggleLanguage,
   onSignIn,
   onSignUp,
+  onTryDemo,
+  onRequestPasswordReset,
   t,
 }: AuthViewProps) {
-  const [mode, setMode] = useState<'signin' | 'signup'>('signin');
+  const [mode, setMode] = useState<'signin' | 'signup' | 'forgot'>('signin');
   const [shopName, setShopName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [infoMsg, setInfoMsg] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
   const [isBrowserOnline, setIsBrowserOnline] = useState<boolean>(() =>
@@ -51,6 +56,21 @@ export function AuthView({
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg(null);
+    setInfoMsg(null);
+
+    if (mode === 'forgot') {
+      if (!onRequestPasswordReset) return;
+      setSubmitting(true);
+      try {
+        const res = await onRequestPasswordReset(email);
+        setInfoMsg(res.message);
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : 'Unable to request password reset.');
+      } finally {
+        setSubmitting(false);
+      }
+      return;
+    }
 
     if (password.length < 6) {
       setErrorMsg(t.passwordMinLengthError);
@@ -72,12 +92,14 @@ export function AuthView({
   };
 
   const handleDemoLogin = async () => {
+    if (!onTryDemo) return;
     setErrorMsg(null);
+    setInfoMsg(null);
     setSubmitting(true);
     try {
-      await onSignIn('demo@khaasretail.pk', 'password123');
+      await onTryDemo();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Demo login failed.');
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to start demo mode.');
     } finally {
       setSubmitting(false);
     }
@@ -173,6 +195,15 @@ export function AuthView({
             </div>
           )}
 
+          {infoMsg && (
+            <div
+              role="status"
+              className="px-4 py-3 text-xs font-medium text-teal-900 bg-teal-50 border border-teal-200 rounded-lg"
+            >
+              {infoMsg}
+            </div>
+          )}
+
           <form onSubmit={handleSubmit} className="space-y-4">
             {mode === 'signup' && (
               <div>
@@ -224,30 +255,47 @@ export function AuthView({
               </div>
             </div>
 
-            <div>
-              <label
-                htmlFor="auth-password"
-                className="block text-xs font-medium text-slate-700 mb-1"
-              >
-                {t.passwordLabel}
-              </label>
-              <div className="relative">
-                <Lock
-                  className="w-4 h-4 text-slate-400 absolute top-1/2 -translate-y-1/2 start-3 pointer-events-none"
-                  aria-hidden="true"
-                />
-                <input
-                  id="auth-password"
-                  type="password"
-                  required
-                  minLength={6}
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  placeholder="••••••••"
-                  className="w-full h-10 ps-9 pe-3 text-sm bg-slate-50 border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:border-teal-700 focus:bg-white"
-                />
+            {mode !== 'forgot' && (
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <label
+                    htmlFor="auth-password"
+                    className="block text-xs font-medium text-slate-700"
+                  >
+                    {t.passwordLabel}
+                  </label>
+                  {mode === 'signin' && onRequestPasswordReset && isSupabaseConfigured && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMode('forgot');
+                        setErrorMsg(null);
+                        setInfoMsg(null);
+                      }}
+                      className="text-xs font-medium text-teal-700 hover:text-teal-800 cursor-pointer"
+                    >
+                      {lang === 'ur' ? 'پاس ورڈ بھول گئے؟' : 'Forgot password?'}
+                    </button>
+                  )}
+                </div>
+                <div className="relative">
+                  <Lock
+                    className="w-4 h-4 text-slate-400 absolute top-1/2 -translate-y-1/2 start-3 pointer-events-none"
+                    aria-hidden="true"
+                  />
+                  <input
+                    id="auth-password"
+                    type="password"
+                    required
+                    minLength={6}
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    placeholder="••••••••"
+                    className="w-full h-10 ps-9 pe-3 text-sm bg-slate-50 border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:border-teal-700 focus:bg-white"
+                  />
+                </div>
               </div>
-            </div>
+            )}
 
             <button
               type="submit"
@@ -256,22 +304,43 @@ export function AuthView({
             >
               {submitting
                 ? t.signingInLabel
+                : mode === 'forgot'
+                ? lang === 'ur'
+                  ? 'ری سیٹ لنک بھیجیں'
+                  : 'Send Reset Link'
                 : mode === 'signin'
                 ? t.signInBtn
                 : t.createAccountBtn}
             </button>
+            {mode === 'forgot' && (
+              <button
+                type="button"
+                onClick={() => {
+                  setMode('signin');
+                  setErrorMsg(null);
+                  setInfoMsg(null);
+                }}
+                className="w-full text-xs font-medium text-slate-600 hover:text-slate-900 cursor-pointer"
+              >
+                {lang === 'ur' ? 'سائن ان پر واپس جائیں' : 'Back to Sign In'}
+              </button>
+            )}
           </form>
 
-          {!isSupabaseConfigured && (
-            <div className="pt-4 border-t border-slate-200">
+          {onTryDemo && (
+            <div className="pt-4 border-t border-slate-200 space-y-2">
               <button
                 type="button"
                 disabled={submitting}
                 onClick={handleDemoLogin}
-                className="w-full h-10 px-4 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors cursor-pointer"
+                data-testid="try-demo-btn"
+                className="w-full h-10 px-4 text-xs font-semibold text-teal-900 bg-teal-50 hover:bg-teal-100 border border-teal-200 rounded-lg transition-colors cursor-pointer"
               >
-                {t.demoSignInBtn}
+                {t.tryDemoBtn}
               </button>
+              <p className="text-[11px] leading-relaxed text-slate-500 text-center">
+                {t.tryDemoNote}
+              </p>
             </div>
           )}
         </div>

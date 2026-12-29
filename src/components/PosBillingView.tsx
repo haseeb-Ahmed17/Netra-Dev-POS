@@ -77,6 +77,7 @@ import type {
 } from '../types';
 import { CameraScannerPanel } from './CameraScannerPanel';
 import { ProductImage } from './ProductImage';
+import { evaluateCashReceived } from '../lib/cashPayment';
 import { calculateDueDateFromSchedule } from './UdhaarView';
 
 export interface InlineUdhaarCustomerPayload {
@@ -89,6 +90,7 @@ export interface InlineUdhaarCustomerPayload {
 export interface PosCheckoutPayload {
   customerId?: string;
   customerName: string;
+  customerPhone?: string;
   udhaarCustomerId?: string;
   discountPercent: number;
   discountMode?: 'percent' | 'fixed';
@@ -157,6 +159,7 @@ interface PosBillingViewProps {
   onHoldCurrentBill?: (payload: {
     customerId?: string;
     customerName: string;
+    customerPhone?: string;
     discountPercent: number;
     discountMode: 'percent' | 'fixed';
     fixedDiscountAmount: number;
@@ -215,6 +218,7 @@ export function PosBillingView({
 
   const [selectedCustomerId, setSelectedCustomerId] = useState<string>('');
   const [customerName, setCustomerName] = useState('');
+  const [customerPhone, setCustomerPhone] = useState('');
   const [selectedUdhaarKey, setSelectedUdhaarKey] = useState<string>('');
   const [showQuickKhataForm, setShowQuickKhataForm] = useState(false);
   const [quickKhataName, setQuickKhataName] = useState('');
@@ -636,22 +640,27 @@ export function PosBillingView({
   const splitUsesUdhaar = paymentSplits.some((sp) => sp.method === 'udhaar' && sp.amount > 0);
   const splitRemaining = roundCurrency(grandTotal - splitTotal);
 
+  const cashEvaluation = useMemo(
+    () => evaluateCashReceived(cashTenderedInput, grandTotal),
+    [cashTenderedInput, grandTotal]
+  );
+
   const parsedTendered = isSplitMode
     ? splitTotal
     : paymentMethod === 'cash'
-    ? cashTenderedInput.trim() === ''
-      ? grandTotal
-      : Math.max(0, Number(cashTenderedInput) || 0)
+    ? cashEvaluation.amountTendered
     : paymentMethod === 'udhaar'
     ? 0
     : grandTotal;
+
+  const isCashInvalid =
+    !isSplitMode && paymentMethod === 'cash' && cashEvaluation.status === 'invalid';
 
   const isCashInsufficient =
     !isSplitMode &&
     paymentMethod === 'cash' &&
     grandTotal > 0 &&
-    cashTenderedInput.trim() !== '' &&
-    parsedTendered < grandTotal;
+    cashEvaluation.status === 'insufficient';
 
   const isSplitInvalid =
     isSplitMode && grandTotal > 0 && Math.abs(splitTotal - grandTotal) > 1;
@@ -697,16 +706,21 @@ export function PosBillingView({
     currentCustomerBal + udhaarChargeAmount > activeCreditLimit;
 
   const changeDue =
-    !isSplitMode && paymentMethod === 'cash'
-      ? Math.max(0, parsedTendered - grandTotal)
-      : 0;
+    !isSplitMode && paymentMethod === 'cash' ? cashEvaluation.changeDue : 0;
 
   const handleSelectCustomer = (nextCustomerId: string) => {
     setSelectedCustomerId(nextCustomerId);
     const cust = customers.find((c) => c.id === nextCustomerId);
-    if (cust && typeof cust.discountPercent === 'number' && cust.discountPercent > 0) {
-      setDiscountMode('percent');
-      setDiscountPercent(cust.discountPercent);
+    if (cust) {
+      setCustomerName(cust.name || '');
+      setCustomerPhone(cust.phone || '');
+      if (typeof cust.discountPercent === 'number' && cust.discountPercent > 0) {
+        setDiscountMode('percent');
+        setDiscountPercent(cust.discountPercent);
+      }
+    } else {
+      setCustomerName('');
+      setCustomerPhone('');
     }
   };
 
@@ -725,6 +739,8 @@ export function PosBillingView({
     });
     setSelectedUdhaarKey(`khata:${khataCustomer.id}`);
     setSelectedCustomerId(crmCustomer.id);
+    setCustomerName(crmCustomer.name || '');
+    setCustomerPhone(crmCustomer.phone || '');
     setShowQuickKhataForm(false);
     setQuickKhataName('');
     setQuickKhataPhone('');
@@ -735,6 +751,7 @@ export function PosBillingView({
     if (
       isSubmittingSale ||
       lineItems.length === 0 ||
+      isCashInvalid ||
       isCashInsufficient ||
       isSplitInvalid ||
       isUdhaarInvalid ||
@@ -768,13 +785,24 @@ export function PosBillingView({
           ? selectedUdhaarOption?.crmCustomerId ?? (selectedCrmCustomer?.id || undefined)
           : selectedCrmCustomer?.id;
 
-      const resolvedName = inlineNewUdhaarCustomer
+      const manualName = customerName.trim();
+      const manualPhone = customerPhone.trim();
+
+      const resolvedName = manualName
+        ? manualName
+        : inlineNewUdhaarCustomer
         ? inlineNewUdhaarCustomer.name
         : needsUdhaarCustomer && selectedUdhaarOption
         ? selectedUdhaarOption.name
-        : selectedCrmCustomer
-        ? selectedCrmCustomer.name
-        : customerName.trim();
+        : '';
+
+      const resolvedPhone = manualPhone
+        ? manualPhone
+        : inlineNewUdhaarCustomer
+        ? inlineNewUdhaarCustomer.phone
+        : needsUdhaarCustomer && selectedUdhaarOption
+        ? selectedUdhaarOption.phone || ''
+        : '';
 
       const resolvedTid =
         (paymentMethod === 'jazzcash' ||
@@ -791,6 +819,7 @@ export function PosBillingView({
       const created = await onCompleteSale({
         customerId: resolvedCrmCustomerId,
         customerName: resolvedName,
+        customerPhone: resolvedPhone || undefined,
         udhaarCustomerId: resolvedUdhaarCustomerId,
         discountPercent: discountMode === 'percent' ? discountPercent : Math.round(effectiveDiscountPercent * 100) / 100,
         discountMode,
@@ -810,6 +839,7 @@ export function PosBillingView({
         setShowConfirmCheckout(false);
         setSelectedCustomerId('');
         setCustomerName('');
+        setCustomerPhone('');
         setSelectedUdhaarKey('');
         setShowQuickKhataForm(false);
         setQuickKhataName('');
@@ -831,6 +861,7 @@ export function PosBillingView({
 
   const canCheckout =
     lineItems.length > 0 &&
+    !isCashInvalid &&
     !isCashInsufficient &&
     !isSplitInvalid &&
     !isUdhaarInvalid &&
@@ -1227,12 +1258,15 @@ export function PosBillingView({
                     onClick={() => {
                       onHoldCurrentBill({
                         customerId: selectedCustomerId || undefined,
-                        customerName:
-                          selectedCrmCustomer?.name || customerName.trim(),
+                        customerName: customerName.trim(),
+                        customerPhone: customerPhone.trim() || undefined,
                         discountPercent,
                         discountMode,
                         fixedDiscountAmount: Number(fixedDiscountInput) || 0,
                       });
+                      setSelectedCustomerId('');
+                      setCustomerName('');
+                      setCustomerPhone('');
                       setQtyDrafts({});
                     }}
                     className="inline-flex items-center gap-1 px-2 py-1 text-xs font-semibold text-amber-800 bg-amber-50 border border-amber-200 hover:bg-amber-100 rounded-md cursor-pointer"
@@ -1707,15 +1741,40 @@ export function PosBillingView({
                 ))}
               </select>
 
-              {!selectedCustomerId && !needsUdhaarCustomer && (
-                <input
-                  type="text"
-                  value={customerName}
-                  onChange={(e) => setCustomerName(e.target.value)}
-                  placeholder={t.customerOptionalPlaceholder}
-                  className="w-full h-10 px-3 text-sm bg-slate-50 border border-slate-200 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-teal-700 focus:bg-white transition-colors"
-                />
-              )}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <div>
+                  <label
+                    htmlFor="pos-customer-name-input"
+                    className="block text-[11px] font-medium text-slate-600 mb-1"
+                  >
+                    {t.customerLabel}
+                  </label>
+                  <input
+                    id="pos-customer-name-input"
+                    type="text"
+                    value={customerName}
+                    onChange={(e) => setCustomerName(e.target.value)}
+                    placeholder={t.customerNameInputPlaceholder}
+                    className="w-full h-10 px-3 text-sm bg-slate-50 border border-slate-200 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-teal-700 focus:bg-white transition-colors"
+                  />
+                </div>
+                <div>
+                  <label
+                    htmlFor="pos-customer-phone-input"
+                    className="block text-[11px] font-medium text-slate-600 mb-1"
+                  >
+                    {t.customerContactLabel}
+                  </label>
+                  <input
+                    id="pos-customer-phone-input"
+                    type="tel"
+                    value={customerPhone}
+                    onChange={(e) => setCustomerPhone(e.target.value)}
+                    placeholder={t.customerContactPlaceholder}
+                    className="w-full h-10 px-3 text-sm font-mono bg-slate-50 border border-slate-200 rounded-lg text-slate-900 placeholder:text-slate-400 placeholder:font-sans focus:outline-none focus:border-teal-700 focus:bg-white transition-colors"
+                  />
+                </div>
+              </div>
             </div>
 
             <div className="space-y-2">
@@ -1957,39 +2016,46 @@ export function PosBillingView({
                   >
                     {t.amountTenderedLabel}
                   </label>
-                  <input
-                    id="cash-tendered-input"
-                    type="number"
-                    min={0}
-                    value={cashTenderedInput}
-                    onChange={(e) => setCashTenderedInput(e.target.value)}
-                    placeholder={String(grandTotal)}
-                    className="w-32 h-9 px-2.5 text-end font-mono text-sm font-semibold bg-white border border-slate-300 rounded-md text-slate-900 tabular-nums focus:outline-none focus:border-teal-700"
-                  />
-                </div>
-
-                <div className="flex items-center justify-between gap-1.5 flex-wrap">
-                  <button
-                    type="button"
-                    onClick={() => setCashTenderedInput(String(grandTotal))}
-                    className="px-2 py-1 text-xs font-medium bg-white border border-slate-200 hover:border-slate-300 rounded text-slate-700 cursor-pointer"
-                  >
-                    {t.exactAmount}
-                  </button>
-                  {[1000, 2000, 5000].map((preset) => (
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      id="cash-tendered-input"
+                      type="text"
+                      inputMode="decimal"
+                      autoComplete="off"
+                      value={cashTenderedInput}
+                      onChange={(e) => setCashTenderedInput(e.target.value)}
+                      placeholder={String(grandTotal)}
+                      aria-invalid={isCashInvalid || isCashInsufficient}
+                      className={`w-32 h-9 px-2.5 text-end font-mono text-sm font-semibold bg-white border rounded-md text-slate-900 tabular-nums focus:outline-none ${
+                        isCashInvalid || isCashInsufficient
+                          ? 'border-red-400 focus:border-red-600'
+                          : 'border-slate-300 focus:border-teal-700'
+                      }`}
+                    />
                     <button
-                      key={preset}
                       type="button"
-                      onClick={() => setCashTenderedInput(String(preset))}
-                      className="px-2 py-1 text-xs font-mono bg-white border border-slate-200 hover:border-slate-300 rounded text-slate-700 tabular-nums cursor-pointer"
+                      onClick={() => setCashTenderedInput(String(grandTotal))}
+                      className="h-9 px-2.5 text-xs font-medium bg-white border border-slate-200 hover:border-slate-300 rounded-md text-slate-700 whitespace-nowrap cursor-pointer"
                     >
-                      {preset.toLocaleString('en-PK')}
+                      {t.exactAmount}
                     </button>
-                  ))}
+                  </div>
                 </div>
 
-                {isCashInsufficient ? (
-                  <p className="text-xs font-medium text-red-700">{t.insufficientCash}</p>
+                {isCashInvalid ? (
+                  <p role="alert" className="text-xs font-medium text-red-700">
+                    {t.invalidCashAmount}
+                  </p>
+                ) : isCashInsufficient ? (
+                  <div
+                    role="alert"
+                    className="flex items-center justify-between gap-2 pt-1 border-t border-red-200 text-xs font-medium text-red-700"
+                  >
+                    <span>{t.insufficientCash}</span>
+                    <span className="font-mono font-bold tabular-nums whitespace-nowrap">
+                      {t.shortfallLabel}: {formatCurrency(cashEvaluation.shortfall, lang)}
+                    </span>
+                  </div>
                 ) : (
                   <div className="flex items-center justify-between pt-1 border-t border-slate-200 text-xs">
                     <span className="font-medium text-slate-600">{t.changeDueLabel}</span>
@@ -2319,6 +2385,12 @@ export function PosBillingView({
                         <button
                           type="button"
                           onClick={() => {
+                            setSelectedCustomerId(hb.customerId || '');
+                            setCustomerName(hb.customerName || '');
+                            setCustomerPhone(hb.customerPhone || '');
+                            setDiscountMode(hb.discountMode || 'percent');
+                            setDiscountPercent(hb.discountPercent || 0);
+                            setFixedDiscountInput(String(hb.fixedDiscountAmount || 0));
                             onResumeHeldBill(hb);
                             setShowHeldModal(false);
                           }}

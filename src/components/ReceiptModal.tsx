@@ -105,6 +105,9 @@ export function ReceiptModal({
       `${t.dateLabel}: ${formatDateTime(order.createdAt)}`,
       `${t.cashierLabel}: ${activeCashier}`,
       `${t.customerLabel}: ${order.customerName || t.walkInCustomer}`,
+      ...(order.customerPhone
+        ? [`${t.customerContactLabel}: ${order.customerPhone}`]
+        : []),
       '----------------------------------------',
       ...order.items.map((item) => {
         const name = lang === 'ur' ? item.nameUr : item.nameEn;
@@ -255,6 +258,12 @@ export function ReceiptModal({
                 <span className="text-slate-500">{t.customerLabel}:</span>
                 <span>{order.customerName || t.walkInCustomer}</span>
               </div>
+              {order.customerPhone && (
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-500">{t.customerContactLabel}:</span>
+                  <span className="font-mono tabular-nums">{order.customerPhone}</span>
+                </div>
+              )}
             </div>
 
             <table className="w-full my-3 text-[11px]">

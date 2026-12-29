@@ -162,14 +162,14 @@ async function runTests(): Promise<void> {
     'src/App.tsx must re-verify Super Admin status when Supabase refreshes JWT sessions'
   );
 
-  // Founder email normalization & safe diagnostics regression tests
+  // Founder email normalization & safe diagnostics regression tests (Priority 0: NO hardcoded founder fallback)
   const defaultFounderCfg = resolveFounderEmailConfig(undefined);
-  assertEqual(defaultFounderCfg.effectiveFounderEmail, 'bc260436573@vu.edu.pk', 'unset INITIAL_FOUNDER_EMAIL falls back to exact founder email');
-  assertEqual(defaultFounderCfg.founderEmailSource, 'default_fallback', 'unset env uses default_fallback');
+  assertEqual(defaultFounderCfg.effectiveFounderEmail, '', 'unset INITIAL_FOUNDER_EMAIL must remain unconfigured (no hardcoded fallback)');
+  assertEqual(defaultFounderCfg.founderEmailSource, 'unconfigured', 'unset env uses unconfigured');
 
   const emptyQuotedCfg = resolveFounderEmailConfig('""');
-  assertEqual(emptyQuotedCfg.effectiveFounderEmail, 'bc260436573@vu.edu.pk', 'empty literal quotes "" must fall back to founder email');
-  assertEqual(emptyQuotedCfg.founderEmailSource, 'default_fallback', 'empty literal quotes "" uses default_fallback');
+  assertEqual(emptyQuotedCfg.effectiveFounderEmail, '', 'empty literal quotes "" must remain unconfigured');
+  assertEqual(emptyQuotedCfg.founderEmailSource, 'unconfigured', 'empty literal quotes "" uses unconfigured');
   assertEqual(emptyQuotedCfg.rawEnvHadSurroundingQuotes, true, 'empty literal quotes "" records rawEnvHadSurroundingQuotes');
 
   const quotedFounderCfg = resolveFounderEmailConfig(' "BC260436573@VU.EDU.PK" ');
@@ -279,7 +279,7 @@ async function runTests(): Promise<void> {
   assertEqual(mismatchEnvRes.diagnostics.emailComparisonSummary, 'domain_mismatch', 'diagnostics must identify domain_mismatch');
   assertEqual(mismatchEnvStub.getState().updateUserCalled, false, 'updateUserById must not be called on email mismatch');
 
-  // Case B1: Email mismatch from wrong user account logged in
+  // Case B1: Email mismatch from wrong user account logged in (explicit env configured)
   const wrongUserStub = createStubClients({
     authEmail: 'other.owner@gmail.com',
     emailConfirmed: true,
@@ -294,7 +294,7 @@ async function runTests(): Promise<void> {
     {
       adminClient: wrongUserStub.adminClient,
       userClient: wrongUserStub.userClient,
-      rawFounderEnv: undefined,
+      rawFounderEnv: 'bc260436573@vu.edu.pk',
       rawAllowlistEnv: '',
     }
   );
@@ -302,7 +302,7 @@ async function runTests(): Promise<void> {
   assertEqual(wrongUserRes.diagnostics.emailComparisonSummary, 'both_local_and_domain_mismatch', 'non-founder comparison summary');
   assertEqual(wrongUserStub.getState().updateUserCalled, false, 'non-founder must not trigger updateUserById');
 
-  // Case B2: Legacy typo email bc260436573mha@vu.edu.pk must be rejected (never granted Super Admin)
+  // Case B2: Different local-part email must be rejected when explicit founder env is set
   const typoUserStub = createStubClients({
     authEmail: 'bc260436573mha@vu.edu.pk',
     emailConfirmed: true,
@@ -317,16 +317,16 @@ async function runTests(): Promise<void> {
     {
       adminClient: typoUserStub.adminClient,
       userClient: typoUserStub.userClient,
-      rawFounderEnv: undefined,
+      rawFounderEnv: 'bc260436573@vu.edu.pk',
       rawAllowlistEnv: '',
     }
   );
-  assertEqual(typoUserRes.isSuperAdmin, false, 'different local-part email bc260436573mha@vu.edu.pk must not become super admin');
+  assertEqual(typoUserRes.isSuperAdmin, false, 'different local-part email must not become super admin');
   assertEqual(typoUserRes.diagnostics.emailComparisonSummary, 'local_part_mismatch', 'typo email reports local_part_mismatch');
   assertEqual(typoUserRes.diagnostics.founderProvisioningBlockedReason, 'email_mismatch', 'typo email blocked by email_mismatch');
   assertEqual(typoUserStub.getState().updateUserCalled, false, 'typo email must not trigger updateUserById');
 
-  // Case C: Unconfirmed founder email must never be provisioned
+  // Case C: Unconfirmed founder email must never be provisioned even when env matches
   const unconfirmedStub = createStubClients({
     authEmail: 'bc260436573@vu.edu.pk',
     emailConfirmed: false,
@@ -341,7 +341,7 @@ async function runTests(): Promise<void> {
     {
       adminClient: unconfirmedStub.adminClient,
       userClient: unconfirmedStub.userClient,
-      rawFounderEnv: undefined,
+      rawFounderEnv: 'bc260436573@vu.edu.pk',
       rawAllowlistEnv: '',
     }
   );
@@ -350,12 +350,12 @@ async function runTests(): Promise<void> {
   assertEqual(unconfirmedRes.diagnostics.founderProvisioningBlockedReason, 'email_unconfirmed', 'blockedReason must be email_unconfirmed');
   assertEqual(unconfirmedStub.getState().updateUserCalled, false, 'unconfirmed account must not trigger updateUserById');
 
-  // Case D: Successful founder provisioning for bc260436573@vu.edu.pk with unset or "" env
-  const quotedEmptySuccessStub = createStubClients({
+  // Case D: Unset or "" INITIAL_FOUNDER_EMAIL must NEVER auto-provision any email (Priority 0)
+  const quotedEmptyBlockedStub = createStubClients({
     authEmail: 'bc260436573@vu.edu.pk',
     emailConfirmed: true,
   });
-  const quotedEmptySuccessRes = await verifyIsExplicitSuperAdminWithDiagnostics(
+  const quotedEmptyBlockedRes = await verifyIsExplicitSuperAdminWithDiagnostics(
     {
       id: 'founder-uuid-1',
       email: 'bc260436573@vu.edu.pk',
@@ -363,19 +363,18 @@ async function runTests(): Promise<void> {
       jwt: 'stub-jwt',
     },
     {
-      adminClient: quotedEmptySuccessStub.adminClient,
-      userClient: quotedEmptySuccessStub.userClient,
+      adminClient: quotedEmptyBlockedStub.adminClient,
+      userClient: quotedEmptyBlockedStub.userClient,
       rawFounderEnv: '""',
       rawAllowlistEnv: '',
     }
   );
-  assertEqual(quotedEmptySuccessRes.isSuperAdmin, true, 'exact founder bc260436573@vu.edu.pk with "" env must provision successfully');
-  assertEqual(quotedEmptySuccessRes.diagnostics.founderProvisioningAttempted, true, 'founderProvisioningAttempted must be true');
-  assertEqual(quotedEmptySuccessRes.diagnostics.founderProvisionedNow, true, 'founderProvisionedNow must be true');
-  assertEqual(quotedEmptySuccessRes.diagnostics.founderEmailSource, 'default_fallback', '"" falls back to default_fallback');
-  assertEqual(quotedEmptySuccessRes.diagnostics.rawEnvHadSurroundingQuotes, true, 'records rawEnvHadSurroundingQuotes');
-  assertEqual(quotedEmptySuccessStub.getState().updateUserCalled, true, 'updateUserById must be called on verified founder');
-  assertEqual(quotedEmptySuccessStub.getState().updatedAppMetadataRole, 'super_admin', 'app_metadata.role must be set to super_admin');
+  assertEqual(quotedEmptyBlockedRes.isSuperAdmin, false, '"" env must NOT auto-provision Super Admin without explicit founder env');
+  assertEqual(quotedEmptyBlockedRes.diagnostics.founderProvisioningAttempted, false, 'founderProvisioningAttempted must be false when unconfigured');
+  assertEqual(quotedEmptyBlockedRes.diagnostics.founderProvisioningBlockedReason, 'founder_email_unconfigured', 'blockedReason must be founder_email_unconfigured');
+  assertEqual(quotedEmptyBlockedRes.diagnostics.founderEmailSource, 'unconfigured', '"" reports unconfigured');
+  assertEqual(quotedEmptyBlockedRes.diagnostics.rawEnvHadSurroundingQuotes, true, 'records rawEnvHadSurroundingQuotes');
+  assertEqual(quotedEmptyBlockedStub.getState().updateUserCalled, false, 'updateUserById must not be called when unconfigured');
 
   // Case E: Successful founder provisioning with quoted/padded uppercase INITIAL_FOUNDER_EMAIL
   const quotedMatchStub = createStubClients({

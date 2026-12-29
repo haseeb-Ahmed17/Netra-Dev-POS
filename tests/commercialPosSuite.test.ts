@@ -676,25 +676,29 @@ async function runTests(): Promise<void> {
     'Vercel CJS serverless config (api/package.json) and vercel.json must exist for /api/staff/* routing'
   );
 
-  // Runtime simulation of live pre-migration DB (missing employees.pin_hash -> 42703)
-  // returning PAPUDA HOTEL's active Cashier row on legacy fallback select.
+  // Runtime simulation of live pre-migration DB (missing employees.has_pin/pin_state -> 42703)
+  // ensuring client PostgREST queries NEVER request pin_hash or pin_code.
   const simulatedSupabaseClient = {
     from(table: string) {
       assertEqual(table, 'employees', 'Fallback helper queries employees table');
       return {
         select(cols: string) {
-          const includesPinHash = cols.includes('pin_hash');
+          assert(
+            !cols.includes('pin_hash') && !cols.includes('pin_code'),
+            'Client employees SELECT must NEVER request pin_hash or pin_code'
+          );
+          const includesHasPin = cols.includes('has_pin');
           const chain = {
             eq() {
               return chain;
             },
             order: async () => {
-              if (includesPinHash) {
+              if (includesHasPin) {
                 return {
                   data: null,
                   error: {
                     code: '42703',
-                    message: 'column employees.pin_hash does not exist',
+                    message: 'column employees.has_pin does not exist',
                   },
                 };
               }
@@ -707,7 +711,6 @@ async function runTests(): Promise<void> {
                     phone: '',
                     role: 'cashier',
                     is_active: true,
-                    pin_code: '1111',
                     created_at: '2026-11-20T00:00:00.000Z',
                   },
                 ],
@@ -728,12 +731,12 @@ async function runTests(): Promise<void> {
   assertEqual(
     liveSchemaFallback.error,
     null,
-    'Missing pin_hash column (42703) must cleanly fall back to legacy employees query'
+    'Missing has_pin column (42703) must cleanly fall back to core safe employees query'
   );
   assertEqual(
     liveSchemaFallback.supportsPinHashColumn,
     false,
-    'Fallback helper must record supportsPinHashColumn=false when pin_hash column is absent'
+    'Fallback helper must record supportsPinHashColumn=false when metadata columns are absent'
   );
   const mappedPapudaEmployees = (liveSchemaFallback.data ?? []).map((r) =>
     mapEmployeeFromRow(r)
@@ -742,7 +745,7 @@ async function runTests(): Promise<void> {
   assertEqual(
     hasConfiguredAdmin(mappedPapudaEmployees),
     false,
-    'PAPUDA HOTEL live Cashier-only workspace triggers Create Your Store Admin PIN even before 20261123 migration'
+    'PAPUDA HOTEL live Cashier-only workspace triggers Create Your Store Admin PIN even before migration'
   );
 
   // Placeholder / unconfigured pin_code strings must never falsely mark an Admin as configured

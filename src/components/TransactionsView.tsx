@@ -82,6 +82,7 @@ export function TransactionsView({
         return (
           order.receiptNumber.toLowerCase().includes(q) ||
           order.customerName.toLowerCase().includes(q) ||
+          (order.customerPhone ?? '').toLowerCase().includes(q) ||
           (order.transactionId ?? '').toLowerCase().includes(q)
         );
       });
@@ -344,7 +345,12 @@ export function TransactionsView({
                         {formatDateTime(order.createdAt)}
                       </td>
                       <td className="py-3 px-4 text-slate-700 whitespace-nowrap">
-                        {order.customerName || t.walkInCustomer}
+                        <div>{order.customerName || t.walkInCustomer}</div>
+                        {order.customerPhone && (
+                          <div className="text-[11px] font-mono text-slate-500 tabular-nums">
+                            {order.customerPhone}
+                          </div>
+                        )}
                       </td>
                       <td className="py-3 px-4 text-end font-mono text-slate-700 tabular-nums">
                         {formatQuantity(unitCount)}
@@ -476,9 +482,14 @@ export function TransactionsView({
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 bg-slate-50 border border-slate-200 rounded-xl p-3.5 text-xs">
                 <div>
                   <span className="text-slate-500 block">{t.customerCol}</span>
-                  <span className="font-semibold text-slate-900">
+                  <span className="font-semibold text-slate-900 block">
                     {returnOrder.customerName || t.walkInCustomer}
                   </span>
+                  {returnOrder.customerPhone && (
+                    <span className="font-mono text-[11px] text-slate-500 tabular-nums block">
+                      {returnOrder.customerPhone}
+                    </span>
+                  )}
                 </div>
                 <div>
                   <span className="text-slate-500 block">{t.methodCol}</span>

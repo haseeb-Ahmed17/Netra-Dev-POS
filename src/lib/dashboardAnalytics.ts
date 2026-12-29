@@ -13,11 +13,20 @@ export type DashboardTimeframe =
   | 'today'
   | 'yesterday'
   | 'week'
+  | 'last_week'
   | 'month'
+  | 'last_month'
   | 'year'
   | 'custom';
 export type SalesGranularity = 'daily' | 'weekly' | 'monthly' | 'yearly';
-export type TopProductTimeframe = 'today' | 'yesterday' | 'week' | 'month' | 'year';
+export type TopProductTimeframe =
+  | 'today'
+  | 'yesterday'
+  | 'week'
+  | 'last_week'
+  | 'month'
+  | 'last_month'
+  | 'year';
 export type PaymentBreakdownMethod =
   | 'cash'
   | 'jazzcash'
@@ -200,6 +209,46 @@ export function resolvePeriodWindow(
     };
   }
 
+  if (timeframe === 'last_week') {
+    const dayOfWeekMon = (now.getDay() + 6) % 7; // Mon=0 .. Sun=6
+    const thisWeekStart = new Date(
+      now.getFullYear(),
+      now.getMonth(),
+      now.getDate() - dayOfWeekMon
+    );
+    const lastWeekStart = new Date(
+      thisWeekStart.getFullYear(),
+      thisWeekStart.getMonth(),
+      thisWeekStart.getDate() - 7
+    );
+    const lastWeekEnd = new Date(
+      thisWeekStart.getFullYear(),
+      thisWeekStart.getMonth(),
+      thisWeekStart.getDate() - 1
+    );
+    const prevWeekStart = new Date(
+      lastWeekStart.getFullYear(),
+      lastWeekStart.getMonth(),
+      lastWeekStart.getDate() - 7
+    );
+    const prevWeekEnd = new Date(
+      lastWeekStart.getFullYear(),
+      lastWeekStart.getMonth(),
+      lastWeekStart.getDate() - 1
+    );
+
+    return {
+      startMs: startOfDayMs(lastWeekStart),
+      endMs: endOfDayMs(lastWeekEnd),
+      startYmd: toLocalYmd(lastWeekStart),
+      endYmd: toLocalYmd(lastWeekEnd),
+      prevStartMs: startOfDayMs(prevWeekStart),
+      prevEndMs: endOfDayMs(prevWeekEnd),
+      prevStartYmd: toLocalYmd(prevWeekStart),
+      prevEndYmd: toLocalYmd(prevWeekEnd),
+    };
+  }
+
   if (timeframe === 'month') {
     const monthStart = new Date(now.getFullYear(), now.getMonth(), 1);
     const prevMonthStart = new Date(now.getFullYear(), now.getMonth() - 1, 1);
@@ -212,6 +261,24 @@ export function resolvePeriodWindow(
       endMs: todayEnd,
       startYmd: toLocalYmd(monthStart),
       endYmd: todayYmd,
+      prevStartMs: startOfDayMs(prevMonthStart),
+      prevEndMs: endOfDayMs(prevMonthEnd),
+      prevStartYmd: toLocalYmd(prevMonthStart),
+      prevEndYmd: toLocalYmd(prevMonthEnd),
+    };
+  }
+
+  if (timeframe === 'last_month') {
+    const lastMonthStart = new Date(now.getFullYear(), now.getMonth() - 1, 1);
+    const lastMonthEnd = new Date(now.getFullYear(), now.getMonth(), 0);
+    const prevMonthStart = new Date(now.getFullYear(), now.getMonth() - 2, 1);
+    const prevMonthEnd = new Date(now.getFullYear(), now.getMonth() - 1, 0);
+
+    return {
+      startMs: startOfDayMs(lastMonthStart),
+      endMs: endOfDayMs(lastMonthEnd),
+      startYmd: toLocalYmd(lastMonthStart),
+      endYmd: toLocalYmd(lastMonthEnd),
       prevStartMs: startOfDayMs(prevMonthStart),
       prevEndMs: endOfDayMs(prevMonthEnd),
       prevStartYmd: toLocalYmd(prevMonthStart),

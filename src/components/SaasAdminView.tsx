@@ -14,6 +14,12 @@ import {
   X,
 } from 'lucide-react';
 import type { TranslationStrings } from '../i18n';
+import {
+  PROTECTED_CORE_FEATURES,
+  TOGGLEABLE_FEATURES,
+  parseStoredFeatureFlags,
+  type TenantFeatureFlags,
+} from '../lib/featureFlags';
 import type { AdminSubscriptionAction } from '../lib/posRepository';
 import type {
   Language,
@@ -44,6 +50,8 @@ interface SaasAdminViewProps {
       status?: ShopSubscriptionStatus;
       suspendedReason?: string;
       paymentEntry?: SubscriptionPaymentEntry;
+      featureFlags?: TenantFeatureFlags;
+      aiDailyLimit?: number | null;
     }
   ) => void;
   lang: Language;
@@ -91,6 +99,8 @@ export function SaasAdminView({
   const [reasonInput, setReasonInput] = useState('');
   const [paymentAmountInput, setPaymentAmountInput] = useState('');
   const [paymentNoteInput, setPaymentNoteInput] = useState('');
+  const [aiDailyLimitInput, setAiDailyLimitInput] = useState('');
+  const [featureFlagsInput, setFeatureFlagsInput] = useState<TenantFeatureFlags>({});
 
   const stats = useMemo(() => {
     let activeCount = 0;
@@ -156,6 +166,12 @@ export function SaasAdminView({
     setReasonInput(sub.suspendedReason ?? '');
     setPaymentAmountInput('');
     setPaymentNoteInput('');
+    setAiDailyLimitInput(
+      sub.aiDailyLimit === null || sub.aiDailyLimit === undefined
+        ? ''
+        : String(sub.aiDailyLimit)
+    );
+    setFeatureFlagsInput(parseStoredFeatureFlags(sub.featureFlags));
   };
 
   return (
@@ -586,12 +602,19 @@ export function SaasAdminView({
                 e.preventDefault();
                 const amt = Math.max(0, Number(paymentAmountInput) || 0);
                 const isSelf = Boolean(currentUserId && managingSub.userId === currentUserId);
+                const trimmedAiLimit = aiDailyLimitInput.trim();
+                const parsedAiLimit =
+                  trimmedAiLimit === ''
+                    ? null
+                    : Math.min(5000, Math.max(0, Math.floor(Number(trimmedAiLimit) || 0)));
                 onUpdateSubscriptionMeta(managingSub, {
                   planName: planNameInput.trim() || managingSub.planName,
                   maxBranches: Math.max(1, Number(maxBranchesInput) || 1),
                   maxEmployees: Math.max(1, Number(maxEmployeesInput) || 1),
                   status: isSelf ? 'active' : statusInput,
                   suspendedReason: isSelf ? '' : reasonInput.trim(),
+                  featureFlags: featureFlagsInput,
+                  aiDailyLimit: parsedAiLimit,
                   paymentEntry:
                     amt > 0
                       ? {
@@ -606,7 +629,7 @@ export function SaasAdminView({
                 });
                 setManagingSub(null);
               }}
-              className="p-5 space-y-4"
+              className="p-5 space-y-4 max-h-[80vh] overflow-y-auto"
             >
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div>
@@ -704,6 +727,72 @@ export function SaasAdminView({
                     placeholder="Bank / JazzCash ref"
                     className="w-full h-10 px-3 text-sm bg-slate-50 border border-slate-200 rounded-lg"
                   />
+                </div>
+              </div>
+
+              <div className="pt-3 border-t border-slate-100 space-y-3">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div>
+                    <div className="text-xs font-semibold text-slate-800">
+                      Feature Controls &amp; AI Daily Quota
+                    </div>
+                    <p className="text-[11px] text-slate-500">
+                      Core features ({Array.from(PROTECTED_CORE_FEATURES).join(', ')}) are always locked ON.
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <label
+                      htmlFor="ai-daily-limit-input"
+                      className="text-xs font-medium text-slate-700 whitespace-nowrap"
+                    >
+                      AI Limit / Day
+                    </label>
+                    <input
+                      id="ai-daily-limit-input"
+                      type="number"
+                      min={0}
+                      max={5000}
+                      value={aiDailyLimitInput}
+                      onChange={(e) => setAiDailyLimitInput(e.target.value)}
+                      placeholder="Default"
+                      className="w-24 h-9 px-2.5 text-xs font-mono bg-slate-50 border border-slate-200 rounded-lg"
+                    />
+                  </div>
+                </div>
+                <p className="text-[11px] text-slate-500">
+                  Leave AI Limit blank for server default, enter <span className="font-mono">0</span> to disable AI for this shop, or enter <span className="font-mono">1–5000</span>.
+                </p>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  {TOGGLEABLE_FEATURES.map((feat) => {
+                    const enabled = featureFlagsInput[feat.key] !== false;
+                    return (
+                      <label
+                        key={feat.key}
+                        className="flex items-start gap-2 p-2 rounded-lg border border-slate-200 bg-slate-50/70 hover:bg-slate-50 cursor-pointer"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={enabled}
+                          onChange={(e) => {
+                            const checked = e.target.checked;
+                            setFeatureFlagsInput((prev) => ({
+                              ...prev,
+                              [feat.key]: checked,
+                            }));
+                          }}
+                          className="mt-0.5 rounded border-slate-300 text-teal-700 focus:ring-teal-500"
+                        />
+                        <span className="min-w-0">
+                          <span className="block text-xs font-medium text-slate-800">
+                            {lang === 'ur' ? feat.labelUr : feat.labelEn}
+                          </span>
+                          <span className="block text-[10px] text-slate-500 leading-snug">
+                            {feat.descriptionEn}
+                          </span>
+                        </span>
+                      </label>
+                    );
+                  })}
                 </div>
               </div>
 

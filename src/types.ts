@@ -1,5 +1,7 @@
 import type { SellingMode, SellingType, SellingUnit } from './lib/unitUtils';
 
+import type { TenantFeatureFlags } from './lib/featureFlags';
+
 export type Language = 'en' | 'ur';
 export type { SellingMode, SellingType, SellingUnit };
 
@@ -103,6 +105,7 @@ export interface HeldBill {
   cart: CartItem[];
   customerId?: string;
   customerName: string;
+  customerPhone?: string;
   discountPercent: number;
   discountMode: 'percent' | 'fixed';
   fixedDiscountAmount: number;
@@ -158,6 +161,7 @@ export interface OrderRecord {
   shiftId?: string;
   customerId?: string;
   customerName: string;
+  customerPhone?: string;
   udhaarCustomerId?: string;
   paymentMethod: PaymentMethod;
   paymentSplits?: PaymentSplit[];
@@ -446,6 +450,8 @@ export interface SubscriptionRecord {
   adminConfigured?: boolean;
   lastSignInAt?: string;
   paymentHistory?: SubscriptionPaymentEntry[];
+  featureFlags?: TenantFeatureFlags;
+  aiDailyLimit?: number | null;
   createdAt: string;
   updatedAt?: string;
 }

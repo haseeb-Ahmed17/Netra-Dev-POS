@@ -598,7 +598,6 @@ export function AiAssistantView({
           activeModule: 'ai_assistant',
           shopName,
           branchName: activeBranchName,
-          customPermissions,
         },
         {
           signal: controller.signal,

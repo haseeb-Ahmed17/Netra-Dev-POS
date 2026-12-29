@@ -60,10 +60,19 @@ import {
   loadExtendedModulesAsync,
   loadExtendedModulesSync,
   parseWorkspaceBackupJson,
+  resetDemoExtendedModules,
   saveExtendedModules,
   saveExtendedModulesAsync,
   type ExtendedWorkspaceModules,
 } from './lib/posExtendedStore';
+import {
+  DEMO_STAFF_SESSION_KEY,
+  DEMO_STORAGE_PREFIX,
+  hasPersistedDemoSession,
+  isDemoUserId,
+  readPersistedDemoUser,
+  setDemoModeActive,
+} from './lib/demoMode';
 import {
   adminUpdateSubscription,
   adminUpdateSubscriptionMeta,
@@ -78,6 +87,8 @@ import {
   deleteProductRecord,
   ensureOwnerStaffRlsSession,
   ensureUserSubscription,
+  enterDemoSession,
+  exitDemoSession,
   fetchAllSubscriptions,
   fetchLatestCustomersForPos,
   fetchOmnichannelOrdersApi,
@@ -90,8 +101,10 @@ import {
   insertPurchaseRecord,
   insertUdhaarCustomerRecord,
   insertUdhaarEntryRecord,
+  requestPasswordReset,
   resetUserDemoWorkspace,
   restoreWorkspaceSnapshotLocally,
+  revokeStaffSessionOnServer,
   saveEmployeeRecord,
   saveOfflineAuthContext,
   saveStorefrontSettingsApi,
@@ -150,6 +163,7 @@ import {
   toggleDualCartItemReturn,
   updateDualCartQuantity,
 } from './lib/dualUnitCart';
+import { evaluateCashReceived } from './lib/cashPayment';
 import {
   formatLineItemDisplayQuantity,
   formatQuantityWithUnit,
@@ -212,10 +226,16 @@ import type {
 const LANG_STORAGE_KEY = 'khaas_pos_lang_v1';
 
 function activeStaffStorageKey(userId: string): string {
+  if (isDemoUserId(userId)) {
+    return `${DEMO_STORAGE_PREFIX}active_staff_v1`;
+  }
   return `khaas_pos_active_staff_${userId}_v1`;
 }
 
 function staffSessionStorageKey(userId: string): string {
+  if (isDemoUserId(userId)) {
+    return DEMO_STAFF_SESSION_KEY;
+  }
   return `khaas_pos_staff_session_${userId}_v1`;
 }
 
@@ -283,6 +303,7 @@ export default function App() {
     createDefaultStoreSettings()
   );
 
+  const isDemoModeRef = useRef(false);
   const [isSuperAdmin, setIsSuperAdmin] = useState(false);
   const [authSessionRefreshTick, setAuthSessionRefreshTick] = useState(0);
   const [subscription, setSubscription] = useState<SubscriptionRecord | null>(null);
@@ -430,8 +451,21 @@ export default function App() {
 
     async function initAuth() {
       try {
+        if (hasPersistedDemoSession()) {
+          const demoUser = readPersistedDemoUser();
+          if (demoUser) {
+            isDemoModeRef.current = true;
+            setDemoModeActive(true);
+            if (mounted) {
+              setUser(demoUser);
+            }
+            return;
+          }
+        }
+        isDemoModeRef.current = false;
+        setDemoModeActive(false);
         const activeUser = await getActiveShopkeeper();
-        if (mounted) {
+        if (mounted && !isDemoModeRef.current) {
           setUser(activeUser);
         }
       } finally {
@@ -448,6 +482,15 @@ export default function App() {
         data: { subscription },
       } = supabase.auth.onAuthStateChange((event, session) => {
         if (!mounted) return;
+        // Protect an active Demo Mode session from background Supabase auth events
+        // so real auth state is never disturbed and demo mode is never overwritten unintentionally.
+        if (isDemoModeRef.current) {
+          if (event !== 'SIGNED_IN' || !session?.user) {
+            return;
+          }
+          isDemoModeRef.current = false;
+          exitDemoSession();
+        }
         if (session?.user) {
           const nextId = session.user.id;
           const nextEmail = session.user.email ?? '';
@@ -540,7 +583,7 @@ export default function App() {
         saveStoredStaffSession(userId, null);
         setStaffSession(null);
         setActiveEmployeeId(null);
-        if (!ws.isOffline && activeList.length > 0) {
+        if (!ws.isOffline && !isDemoUserId(userId) && activeList.length > 0) {
           void ensureOwnerStaffRlsSession();
         }
         return;
@@ -610,6 +653,10 @@ export default function App() {
 
   const runOfflineSync = useCallback(
     async (targetUserId: string, targetShopName?: string) => {
+      if (isDemoUserId(targetUserId) || isDemoModeRef.current) {
+        setPendingSyncCount(0);
+        return;
+      }
       if (syncInFlightRef.current) return;
       const queuedForUser = await getOfflineQueueAsync(targetUserId);
       if (queuedForUser.length === 0) {
@@ -808,16 +855,18 @@ export default function App() {
         if (active) setLoadingData(false);
       });
 
-    void fetch(resolveApiUrl('/api/health'))
-      .then((r) => (r.ok ? r.json() : null))
-      .then((h: { whatsappConfigured?: boolean } | null) => {
-        if (active && h && typeof h.whatsappConfigured === 'boolean') {
-          setWhatsappServerConfigured(h.whatsappConfigured);
-        }
-      })
-      .catch(() => {
-        // ignore health check errors offline
-      });
+    if (!isDemoUserId(user.id)) {
+      void fetch(resolveApiUrl('/api/health'))
+        .then((r) => (r.ok ? r.json() : null))
+        .then((h: { whatsappConfigured?: boolean } | null) => {
+          if (active && h && typeof h.whatsappConfigured === 'boolean') {
+            setWhatsappServerConfigured(h.whatsappConfigured);
+          }
+        })
+        .catch(() => {
+          // ignore health check errors offline
+        });
+    }
 
     return () => {
       active = false;
@@ -870,6 +919,18 @@ export default function App() {
       });
     });
 
+    if (isDemoUserId(user.id)) {
+      setAppPinState({
+        checkedUserId: user.id,
+        enabled: false,
+        version: 1,
+        unlocked: true,
+      });
+      return () => {
+        active = false;
+      };
+    }
+
     void fetchAccountSecuritySettings(user.id).then((res) => {
       if (!active) return;
       if (res.ok && res.summary) {
@@ -895,7 +956,7 @@ export default function App() {
   useEffect(() => {
     let active = true;
     const targetUserId = user?.id;
-    if (!targetUserId) {
+    if (!targetUserId || isDemoUserId(targetUserId)) {
       setIsSuperAdmin(false);
       setAllSubscriptions([]);
       setSaasAuditLogs([]);
@@ -1097,11 +1158,73 @@ export default function App() {
     setLang((prev) => (prev === 'en' ? 'ur' : 'en'));
   };
 
+  const handleTryDemo = () => {
+    const demoUser = enterDemoSession();
+    isDemoModeRef.current = true;
+    setIsSuperAdmin(false);
+    setAllSubscriptions([]);
+    setSaasAuditLogs([]);
+    setCloudSyncError(null);
+    setRbacNotice(null);
+    setStaffSession(null);
+    setActiveEmployeeId(null);
+    setPendingSwitchEmployeeId(null);
+    setIsScreenLocked(false);
+    setShowStaffModal(false);
+    setCart([]);
+    setActiveReceiptOrder(null);
+    setActiveReceiptIsReprint(false);
+    setLatestNewOrderId(null);
+    setMobileMenuOpen(false);
+    setWorkspaceLoadedUserId(null);
+    setUser(demoUser);
+    setActiveTab('pos');
+  };
+
+  const handleExitDemo = () => {
+    const prevUserId = user?.id;
+    isDemoModeRef.current = false;
+    exitDemoSession();
+    if (prevUserId && isDemoUserId(prevUserId)) {
+      saveStoredStaffSession(prevUserId, null);
+      clearAppPinUnlockedForSession(prevUserId);
+    }
+    setUser(null);
+    setWorkspaceLoadedUserId(null);
+    setIsSuperAdmin(false);
+    setAllSubscriptions([]);
+    setSaasAuditLogs([]);
+    setSubscription(null);
+    setCloudSyncError(null);
+    setPendingSyncCount(0);
+    setStaffSession(null);
+    setActiveEmployeeId(null);
+    setPendingSwitchEmployeeId(null);
+    setIsScreenLocked(false);
+    setShowStaffModal(false);
+    setAppPinState({
+      checkedUserId: null,
+      enabled: false,
+      version: 1,
+      unlocked: true,
+    });
+    setMobileMenuOpen(false);
+    setCart([]);
+    setActiveReceiptOrder(null);
+    setActiveReceiptIsReprint(false);
+    setLatestNewOrderId(null);
+    setRbacNotice(null);
+  };
+
   const handleSignIn = async (email: string, password: string) => {
     if (isSupabaseConfigured && typeof navigator !== 'undefined' && navigator.onLine === false) {
       throw new Error(
         'Internet connection is required for sign-in. Offline mode only works for an already signed-in store.'
       );
+    }
+    if (isDemoModeRef.current) {
+      isDemoModeRef.current = false;
+      exitDemoSession();
     }
     const signedIn = await signInShopkeeper(email, password);
     setUser(signedIn);
@@ -1113,16 +1236,25 @@ export default function App() {
     password: string,
     shopName: string
   ) => {
+    if (isDemoModeRef.current) {
+      isDemoModeRef.current = false;
+      exitDemoSession();
+    }
     const created = await signUpShopkeeper(email, password, shopName);
     setUser(created);
     setActiveTab('pos');
   };
 
   const handleLogout = async () => {
+    if (user && isDemoUserId(user.id)) {
+      handleExitDemo();
+      return;
+    }
     const prevUserId = user?.id;
     if (activeEmployee) {
       recordEmployeeActivity(activeEmployee.id, activeEmployee.name, activeRole, 'logout');
     }
+    await revokeStaffSessionOnServer(staffSession?.token);
     await signOutShopkeeper();
     if (prevUserId) {
       saveStoredStaffSession(prevUserId, null);
@@ -1269,17 +1401,20 @@ export default function App() {
   const handleHoldCurrentBill = (payload: {
     customerId?: string;
     customerName: string;
+    customerPhone?: string;
     discountPercent: number;
     discountMode: 'percent' | 'fixed';
     fixedDiscountAmount: number;
     label?: string;
   }) => {
     if (!user || cart.length === 0) return;
+    const cleanPhone = payload.customerPhone?.trim() || undefined;
     const held: HeldBill = {
       id: generateUuid(),
       label:
         payload.label?.trim() ||
         payload.customerName.trim() ||
+        cleanPhone ||
         `Hold #${extendedModules.heldBills.length + 1}`,
       createdAt: new Date().toISOString(),
       cashierName: activeEmployee?.name || user.shopName || 'Cashier',
@@ -1287,6 +1422,7 @@ export default function App() {
       cart: [...cart],
       customerId: payload.customerId,
       customerName: payload.customerName,
+      customerPhone: cleanPhone,
       discountPercent: payload.discountPercent,
       discountMode: payload.discountMode,
       fixedDiscountAmount: payload.fixedDiscountAmount,
@@ -1448,6 +1584,7 @@ export default function App() {
   const handleCompleteSale = async ({
     customerId,
     customerName,
+    customerPhone,
     udhaarCustomerId,
     discountPercent,
     discountMode = 'percent',
@@ -1558,19 +1695,26 @@ export default function App() {
       : Math.max(0, total);
     const balanceDue = roundCurrency(Math.max(0, udhaarPortion));
 
-    const effectiveTendered = activeSplits
-      ? roundCurrency(activeSplits.reduce((s, sp) => s + sp.amount, 0))
-      : paymentMethod === 'cash'
-      ? total > 0
-        ? Math.max(total, amountTendered)
-        : total
-      : paymentMethod === 'udhaar'
-      ? 0
-      : total;
-    const changeDue =
-      !activeSplits && paymentMethod === 'cash' && total > 0
-        ? Math.max(0, effectiveTendered - total)
-        : 0;
+    let effectiveTendered: number;
+    let changeDue = 0;
+
+    if (activeSplits) {
+      effectiveTendered = roundCurrency(activeSplits.reduce((s, sp) => s + sp.amount, 0));
+    } else if (paymentMethod === 'cash') {
+      const cashCheck = evaluateCashReceived(amountTendered, total);
+      if (!cashCheck.valid) {
+        setRbacNotice(
+          cashCheck.status === 'invalid' ? t.invalidCashAmount : t.insufficientCash
+        );
+        return null;
+      }
+      effectiveTendered = cashCheck.amountTendered;
+      changeDue = cashCheck.changeDue;
+    } else if (paymentMethod === 'udhaar') {
+      effectiveTendered = 0;
+    } else {
+      effectiveTendered = total;
+    }
 
     const nowTs = Date.now();
     const nowIso = new Date(nowTs).toISOString();
@@ -1582,6 +1726,7 @@ export default function App() {
     let effectiveCustomerId = customerId;
     let effectiveUdhaarCustomerId = udhaarCustomerId;
     let effectiveCustomerName = customerName;
+    let effectiveCustomerPhone = (customerPhone ?? '').trim();
 
     if (udhaarPortion > 0) {
       if (inlineNewUdhaarCustomer && inlineNewUdhaarCustomer.name.trim()) {
@@ -1676,7 +1821,8 @@ export default function App() {
         }
 
         effectiveUdhaarCustomerId = resolvedKhata.id;
-        effectiveCustomerName = resolvedKhata.name || effectiveCustomerName;
+        effectiveCustomerName = effectiveCustomerName || resolvedKhata.name;
+        effectiveCustomerPhone = effectiveCustomerPhone || resolvedKhata.phone || '';
 
         if (resolvedCrm) {
           updatedCustomer = {
@@ -1739,6 +1885,7 @@ export default function App() {
       shiftId: activeShift?.id,
       customerId: effectiveCustomerId,
       customerName: effectiveCustomerName,
+      customerPhone: effectiveCustomerPhone || undefined,
       udhaarCustomerId: effectiveUdhaarCustomerId,
       paymentMethod: primaryMethod,
       paymentSplits: activeSplits,
@@ -3560,6 +3707,8 @@ export default function App() {
       status?: ShopSubscriptionStatus;
       suspendedReason?: string;
       paymentEntry?: SubscriptionPaymentEntry;
+      featureFlags?: SubscriptionRecord['featureFlags'];
+      aiDailyLimit?: number | null;
     }
   ) => {
     if (!user || !isSuperAdmin) return;
@@ -3665,6 +3814,9 @@ export default function App() {
     if (activeEmployee) {
       recordEmployeeActivity(activeEmployee.id, activeEmployee.name, activeRole, 'lock');
     }
+    if (staffSession?.token) {
+      void revokeStaffSessionOnServer(staffSession.token);
+    }
     if (user) {
       saveStoredStaffSession(user.id, null);
     }
@@ -3678,8 +3830,14 @@ export default function App() {
   const handleResetDemo = () => {
     if (!user || !guardAction('workspace.reset')) return;
     setLoadingData(true);
-    resetUserDemoWorkspace(user.id, storeSettings.storeName || user.shopName)
-      .then((ws) => {
+    const targetShopName = storeSettings.storeName || user.shopName;
+    const isDemo = isDemoUserId(user.id);
+    resetUserDemoWorkspace(user.id, targetShopName)
+      .then(async (ws) => {
+        if (isDemo) {
+          const freshExt = await resetDemoExtendedModules(targetShopName);
+          setExtendedModules(freshExt);
+        }
         applyWorkspaceData(user.id, ws);
         setCart([]);
         setLatestNewOrderId(null);
@@ -4128,6 +4286,8 @@ export default function App() {
           onToggleLanguage={handleToggleLanguage}
           onSignIn={handleSignIn}
           onSignUp={handleSignUp}
+          onTryDemo={handleTryDemo}
+          onRequestPasswordReset={requestPasswordReset}
           t={t}
         />
         <PWAUpdatePrompt
@@ -4152,6 +4312,7 @@ export default function App() {
   const latestCompletedOrder =
     orders.find((o) => o.id === latestNewOrderId) ?? null;
   const activeStoreName = storeSettings.storeName || user.shopName || t.brandName;
+  const isDemoSession = isDemoUserId(user.id);
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col">
@@ -4159,7 +4320,7 @@ export default function App() {
         onSelectTab={setActiveTab}
         onToggleMobileMenu={() => setMobileMenuOpen((prev) => !prev)}
         mobileMenuOpen={mobileMenuOpen}
-        isSuperAdmin={isSuperAdmin}
+        isSuperAdmin={isSuperAdmin && !isDemoSession}
         subscription={subscription}
         showLockRegister={staffPinLockEnabled}
         onLockScreen={handleLockScreen}
@@ -4182,7 +4343,7 @@ export default function App() {
         activeEmployeeName={
           activeEmployee?.name ?? (staffPinLockEnabled ? t.roleCashier : activeStoreName)
         }
-        isSuperAdmin={isSuperAdmin}
+        isSuperAdmin={isSuperAdmin && !isDemoSession}
         staffPinLockEnabled={staffPinLockEnabled}
         onOpenStaffSwitcher={() => {
           setPendingSwitchEmployeeId(null);
@@ -4195,7 +4356,42 @@ export default function App() {
       />
 
       <div className="flex-1 lg:ps-64 min-w-0 flex flex-col">
-        {cloudSyncError && (
+        {isDemoSession && (
+          <div
+            role="status"
+            data-testid="demo-mode-banner"
+            className="no-print bg-amber-50 border-b border-amber-200 px-4 sm:px-6 py-2.5"
+          >
+            <div className="max-w-[1440px] mx-auto flex flex-wrap items-center justify-between gap-2.5">
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-amber-950">
+                <span className="font-bold uppercase tracking-wide text-amber-900">
+                  {t.demoBannerTitle}
+                </span>
+                <span className="text-amber-800">{t.demoBannerSubtitle}</span>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={handleResetDemo}
+                  data-testid="demo-reset-btn"
+                  className="px-3 py-1.5 text-xs font-semibold text-amber-950 bg-white hover:bg-amber-100 border border-amber-300 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  {t.resetDemoData}
+                </button>
+                <button
+                  type="button"
+                  onClick={handleExitDemo}
+                  data-testid="demo-exit-btn"
+                  className="px-3 py-1.5 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  {t.exitDemoBtn}
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {cloudSyncError && !isDemoSession && (
           <CloudSyncBanner
             error={cloudSyncError}
             retrying={retryingSync}
@@ -4406,7 +4602,26 @@ export default function App() {
             )}
 
             {activeTab === 'ai_assistant' &&
-              hasRolePermission(activeRole, 'ai.assist', activeEmployee?.customPermissions) && (
+              hasRolePermission(activeRole, 'ai.assist', activeEmployee?.customPermissions) &&
+              (isDemoSession ? (
+                <div className="bg-white border border-amber-200 rounded-xl p-6 sm:p-8 max-w-2xl mx-auto text-center space-y-3">
+                  <h2 className="text-lg font-bold text-slate-900">
+                    {t.demoAiUnavailableTitle}
+                  </h2>
+                  <p className="text-sm text-slate-600 leading-relaxed">
+                    {t.demoAiUnavailableDesc}
+                  </p>
+                  <div className="pt-2">
+                    <button
+                      type="button"
+                      onClick={handleExitDemo}
+                      className="px-4 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition-colors cursor-pointer"
+                    >
+                      {t.exitDemoBtn}
+                    </button>
+                  </div>
+                </div>
+              ) : (
                 <Suspense
                   fallback={
                     <div className="bg-white border border-slate-200 rounded-xl p-6 text-sm text-slate-500">
@@ -4425,7 +4640,7 @@ export default function App() {
                     t={t}
                   />
                 </Suspense>
-              )}
+              ))}
 
             {activeTab === 'inventory' &&
               hasRolePermission(activeRole, 'inventory.write', activeEmployee?.customPermissions) && (
@@ -4610,7 +4825,7 @@ export default function App() {
                 />
               )}
 
-            {activeTab === 'saas_admin' && isSuperAdmin && (
+            {activeTab === 'saas_admin' && isSuperAdmin && !isDemoSession && (
               <SaasAdminView
                 subscriptions={allSubscriptions}
                 auditLogs={saasAuditLogs}

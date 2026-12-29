@@ -30,20 +30,59 @@ var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: tru
 var serverApp_exports = {};
 __export(serverApp_exports, {
   DEFAULT_INITIAL_FOUNDER_EMAIL: () => DEFAULT_INITIAL_FOUNDER_EMAIL,
+  EntitlementsUnavailableError: () => EntitlementsUnavailableError,
+  StaffSessionUnavailableError: () => StaffSessionUnavailableError,
   compareFounderEmails: () => compareFounderEmails,
   createPosExpressApp: () => createPosExpressApp,
+  decodeStaffTokenUnverifiedForRevocation: () => decodeStaffTokenUnverifiedForRevocation,
   maskEmailForDiagnostics: () => maskEmailForDiagnostics,
   normalizeEmailForComparison: () => normalizeEmailForComparison,
+  parseEnforceSubscriptionExpiry: () => parseEnforceSubscriptionExpiry,
   resolveFounderEmailConfig: () => resolveFounderEmailConfig,
-  verifyIsExplicitSuperAdminWithDiagnostics: () => verifyIsExplicitSuperAdminWithDiagnostics
+  signStaffToken: () => signStaffToken,
+  verifyIsExplicitSuperAdminWithDiagnostics: () => verifyIsExplicitSuperAdminWithDiagnostics,
+  verifySignedStaffToken: () => verifySignedStaffToken
 });
 module.exports = __toCommonJS(serverApp_exports);
 var import_config = require("dotenv/config");
-var import_node_crypto4 = __toESM(require("node:crypto"), 1);
+var import_node_crypto5 = __toESM(require("node:crypto"), 1);
 var import_express = __toESM(require("express"), 1);
 var import_supabase_js3 = require("@supabase/supabase-js");
 
 // src/lib/rbac.ts
+var ALL_ROLE_ACTIONS = [
+  "dashboard.view",
+  "reports.view",
+  "pos.checkout",
+  "orders.read",
+  "orders.return",
+  "orders.cancel",
+  "omnichannel.read",
+  "omnichannel.create",
+  "omnichannel.manage_status",
+  "omnichannel.payment",
+  "storefront.manage",
+  "integrations.manage",
+  "shifts.manage",
+  "shifts.close",
+  "inventory.write",
+  "purchases.write",
+  "vendors.write",
+  "expenses.write",
+  "expenses.approve",
+  "customers.write",
+  "customers.delete",
+  "udhaar.write",
+  "branches.manage",
+  "transfers.approve",
+  "whatsapp.send",
+  "audit.view",
+  "backup.manage",
+  "staff.manage",
+  "settings.write",
+  "workspace.reset",
+  "ai.assist"
+];
 var ACTION_REQUIRED_ROLES = {
   "dashboard.view": ["admin", "manager"],
   "reports.view": ["admin", "manager"],
@@ -77,21 +116,39 @@ var ACTION_REQUIRED_ROLES = {
   "workspace.reset": ["admin"],
   "ai.assist": ["admin", "manager", "cashier"]
 };
+var ADMIN_ONLY_ACTIONS = [
+  "staff.manage",
+  "backup.manage",
+  "workspace.reset",
+  "settings.write",
+  "storefront.manage",
+  "integrations.manage",
+  "customers.delete",
+  "branches.manage"
+];
+var ALLOWED_CUSTOM_PERMISSIONS = ALL_ROLE_ACTIONS.filter(
+  (action) => !ADMIN_ONLY_ACTIONS.includes(action)
+);
+var ALLOWED_CUSTOM_PERMISSION_SET = new Set(ALLOWED_CUSTOM_PERMISSIONS);
+function sanitizeCustomPermissions(raw) {
+  if (!Array.isArray(raw)) return [];
+  const unique = /* @__PURE__ */ new Set();
+  for (const item of raw) {
+    if (typeof item === "string") {
+      const normalized = item.trim();
+      if (ALLOWED_CUSTOM_PERMISSION_SET.has(normalized)) {
+        unique.add(normalized);
+      }
+    }
+  }
+  return Array.from(unique);
+}
 function hasRolePermission(role, action, customPermissions) {
   if (!role) return false;
   if (role === "admin") return true;
   if (Array.isArray(customPermissions) && customPermissions.length > 0) {
-    const adminOnlyActions = [
-      "staff.manage",
-      "backup.manage",
-      "workspace.reset",
-      "settings.write",
-      "storefront.manage",
-      "integrations.manage",
-      "customers.delete",
-      "branches.manage"
-    ];
-    if (!adminOnlyActions.includes(action) && customPermissions.includes(action)) {
+    const safeOverrides = sanitizeCustomPermissions(customPermissions);
+    if (!ADMIN_ONLY_ACTIONS.includes(action) && safeOverrides.includes(action)) {
       return true;
     }
   }
@@ -267,6 +324,183 @@ async function verifyAppPinHashAsync(candidatePin, storedHash) {
     diff |= derivedHex.charCodeAt(i) ^ expectedHex.charCodeAt(i);
   }
   return diff === 0;
+}
+
+// src/lib/featureFlags.ts
+var TOGGLEABLE_FEATURES = [
+  {
+    key: "ai_assistant",
+    labelEn: "AI Assistant",
+    labelUr: "AI \u0627\u0633\u0633\u0679\u0646\u0679",
+    descriptionEn: "Server-side AI Q&A and screenshot guidance."
+  },
+  {
+    key: "omnichannel",
+    labelEn: "Omnichannel Orders & Storefront",
+    labelUr: "\u0622\u0646 \u0644\u0627\u0626\u0646 \u0622\u0631\u0688\u0631\u0632 \u0627\u0648\u0631 \u0627\u0633\u0679\u0648\u0631 \u0641\u0631\u0646\u0679",
+    descriptionEn: "Online storefront catalog and omnichannel order management."
+  },
+  {
+    key: "external_integrations",
+    labelEn: "External E-Commerce Integrations",
+    labelUr: "\u0628\u06CC\u0631\u0648\u0646\u06CC \u0627\u06CC \u06A9\u0627\u0645\u0631\u0633 \u0627\u0646\u0636\u0645\u0627\u0645",
+    descriptionEn: "Shopify, WooCommerce, and custom webhook integrations."
+  },
+  {
+    key: "whatsapp",
+    labelEn: "WhatsApp Messaging",
+    labelUr: "\u0648\u0627\u0679\u0633 \u0627\u06CC\u067E \u067E\u06CC\u063A\u0627\u0645\u0627\u062A",
+    descriptionEn: "Automated WhatsApp notifications and Cloud API sending."
+  },
+  {
+    key: "reports_analytics",
+    labelEn: "Reports & Analytics",
+    labelUr: "\u0631\u067E\u0648\u0631\u0679\u0633 \u0627\u0648\u0631 \u062A\u062C\u0632\u06CC\u0627\u062A",
+    descriptionEn: "Executive sales analytics and profit reports."
+  },
+  {
+    key: "expenses",
+    labelEn: "Expenses Module",
+    labelUr: "\u0627\u062E\u0631\u0627\u062C\u0627\u062A",
+    descriptionEn: "Shop expense tracking and approvals."
+  },
+  {
+    key: "udhaar_khata",
+    labelEn: "Udhaar / Khata Ledger",
+    labelUr: "\u0627\u062F\u06BE\u0627\u0631 / \u06A9\u06BE\u0627\u062A\u06C1",
+    descriptionEn: "Customer credit ledger and repayments."
+  },
+  {
+    key: "purchases_vendors",
+    labelEn: "Purchases & Vendors",
+    labelUr: "\u062E\u0631\u06CC\u062F\u0627\u0631\u06CC \u0627\u0648\u0631 \u0633\u067E\u0644\u0627\u0626\u0631\u0632",
+    descriptionEn: "Supplier directory, POs, and stock receiving."
+  },
+  {
+    key: "multi_branch",
+    labelEn: "Multi-Branch & Transfers",
+    labelUr: "\u0645\u062A\u0639\u062F\u062F \u0628\u0631\u0627\u0646\u0686\u0632 \u0627\u0648\u0631 \u0679\u0631\u0627\u0646\u0633\u0641\u0631",
+    descriptionEn: "Multiple branches and inter-branch stock transfers."
+  },
+  {
+    key: "bulk_import",
+    labelEn: "Bulk CSV Import",
+    labelUr: "CSV \u0628\u0644\u06A9 \u0627\u0645\u067E\u0648\u0631\u0679",
+    descriptionEn: "Bulk product catalog CSV imports."
+  }
+];
+var TOGGLEABLE_FEATURE_KEYS = new Set(
+  TOGGLEABLE_FEATURES.map((f) => f.key)
+);
+var PROTECTED_CORE_FEATURES = /* @__PURE__ */ new Set([
+  "auth",
+  "2fa",
+  "app_pin",
+  "billing",
+  "pos_checkout",
+  "receipts",
+  "store_settings",
+  "saas_admin"
+]);
+var MIN_AI_DAILY_LIMIT = 0;
+var MAX_AI_DAILY_LIMIT = 5e3;
+function isFeatureEnabled(featureFlags, featureKey) {
+  if (PROTECTED_CORE_FEATURES.has(featureKey)) {
+    return true;
+  }
+  if (!featureFlags || typeof featureFlags !== "object") {
+    return true;
+  }
+  const value = featureFlags[featureKey];
+  return value !== false;
+}
+function parseStoredFeatureFlags(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return {};
+  }
+  const out = {};
+  for (const [key, value] of Object.entries(raw)) {
+    if (TOGGLEABLE_FEATURE_KEYS.has(key) && !PROTECTED_CORE_FEATURES.has(key) && typeof value === "boolean") {
+      out[key] = value;
+    }
+  }
+  return out;
+}
+function sanitizeFeatureFlagsPatch(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return { ok: false, error: "featureFlags must be a JSON object." };
+  }
+  const patch = {};
+  const rejectedProtectedKeys = [];
+  for (const [key, value] of Object.entries(raw)) {
+    if (PROTECTED_CORE_FEATURES.has(key)) {
+      if (value === false) {
+        rejectedProtectedKeys.push(key);
+      }
+      continue;
+    }
+    if (!TOGGLEABLE_FEATURE_KEYS.has(key)) {
+      continue;
+    }
+    if (typeof value !== "boolean") {
+      return {
+        ok: false,
+        error: `Feature flag "${key}" must be a boolean.`
+      };
+    }
+    patch[key] = value;
+  }
+  if (rejectedProtectedKeys.length > 0) {
+    return {
+      ok: false,
+      error: `Protected core features cannot be disabled: ${rejectedProtectedKeys.join(", ")}.`
+    };
+  }
+  return { ok: true, patch, rejectedProtectedKeys };
+}
+function normalizeAiDailyLimit(raw) {
+  if (raw === null || raw === void 0 || raw === "") {
+    return { ok: true, value: null };
+  }
+  const num = typeof raw === "number" ? raw : Number(raw);
+  if (!Number.isFinite(num) || !Number.isInteger(num)) {
+    return {
+      ok: false,
+      error: "aiDailyLimit must be null (server default) or a whole number between 0 and 5000."
+    };
+  }
+  if (num < MIN_AI_DAILY_LIMIT || num > MAX_AI_DAILY_LIMIT) {
+    return {
+      ok: false,
+      error: `aiDailyLimit must be between ${MIN_AI_DAILY_LIMIT} and ${MAX_AI_DAILY_LIMIT}.`
+    };
+  }
+  return { ok: true, value: num };
+}
+function resolveEffectiveAiDailyLimit(tenantLimit, serverDefaultLimit) {
+  if (tenantLimit === null || tenantLimit === void 0) {
+    return Math.max(1, Math.min(MAX_AI_DAILY_LIMIT, Math.floor(serverDefaultLimit)));
+  }
+  return Math.max(0, Math.min(MAX_AI_DAILY_LIMIT, Math.floor(tenantLimit)));
+}
+function formatFeatureFlagsDiff(before, after) {
+  const changes = [];
+  for (const descriptor of TOGGLEABLE_FEATURES) {
+    const k = descriptor.key;
+    const prev = before[k] !== false;
+    const next = after[k] !== false;
+    if (prev !== next) {
+      changes.push(`${k}: ${prev ? "on" : "off"} -> ${next ? "on" : "off"}`);
+    }
+  }
+  return changes;
+}
+function formatAiDailyLimitDiff(before, after) {
+  const normBefore = before === void 0 ? null : before;
+  const normAfter = after === void 0 ? null : after;
+  if (normBefore === normAfter) return null;
+  const label = (v) => v === null ? "default" : v === 0 ? "0 (disabled)" : String(v);
+  return `ai_daily_limit: ${label(normBefore)} -> ${label(normAfter)}`;
 }
 
 // src/lib/posKnowledgeBase.ts
@@ -729,80 +963,205 @@ function resolveAiAssistantConfig(env = process.env) {
     appUrl
   };
 }
-var AiUsageTracker = class {
+var AiQuotaUnavailableError = class extends Error {
+  constructor(message = "AI quota service is temporarily unavailable. Please retry.") {
+    super(message);
+    this.code = "AI_QUOTA_UNAVAILABLE";
+    this.httpStatus = 503;
+    this.name = "AiQuotaUnavailableError";
+  }
+};
+function getUtcUsageDate(nowMs = Date.now()) {
+  return new Date(nowMs).toISOString().slice(0, 10);
+}
+function firstRpcRow(data) {
+  if (Array.isArray(data)) {
+    const first = data[0];
+    return first && typeof first === "object" ? first : null;
+  }
+  return data && typeof data === "object" ? data : null;
+}
+function toNonNegativeInt(val, fallback = 0) {
+  const num = Number(val);
+  if (!Number.isFinite(num) || num < 0) return fallback;
+  return Math.floor(num);
+}
+var SupabaseAiQuotaStore = class {
+  constructor(adminClient) {
+    this.adminClient = adminClient;
+  }
+  requireClient() {
+    if (!this.adminClient) {
+      throw new AiQuotaUnavailableError(
+        "AI quota database client is not configured on the server."
+      );
+    }
+    return this.adminClient;
+  }
+  async reserve(params) {
+    const client = this.requireClient();
+    const usageDate = params.usageDate || getUtcUsageDate(params.nowMs);
+    let data;
+    let error = null;
+    try {
+      const res = await client.rpc("reserve_ai_daily_quota", {
+        p_user_id: params.tenantUserId,
+        p_request_id: params.requestId,
+        p_daily_limit: params.dailyLimit,
+        p_usage_date: usageDate
+      });
+      data = res.data;
+      error = res.error;
+    } catch (err) {
+      throw new AiQuotaUnavailableError(
+        err instanceof Error ? "Unable to reach AI quota service." : "AI quota service error."
+      );
+    }
+    if (error) {
+      throw new AiQuotaUnavailableError("AI quota reservation failed. Please retry shortly.");
+    }
+    const row = firstRpcRow(data);
+    if (!row) {
+      throw new AiQuotaUnavailableError("AI quota service returned an empty reservation response.");
+    }
+    const rawStatus = String(row.status || "limit_reached");
+    const allowed = row.allowed === true;
+    const usedToday = toNonNegativeInt(row.used_count, 0);
+    const dailyLimit = toNonNegativeInt(row.daily_limit, Math.max(0, params.dailyLimit));
+    const remainingToday = toNonNegativeInt(
+      row.remaining_count,
+      Math.max(0, dailyLimit - usedToday)
+    );
+    return {
+      allowed,
+      status: rawStatus,
+      usageDate: typeof row.usage_date === "string" ? row.usage_date : usageDate,
+      usedToday,
+      remainingToday,
+      dailyLimit,
+      alreadyReserved: row.already_reserved === true
+    };
+  }
+  async commit(params) {
+    const client = this.requireClient();
+    let data;
+    let error = null;
+    try {
+      const res = await client.rpc("commit_ai_daily_quota", {
+        p_user_id: params.tenantUserId,
+        p_request_id: params.requestId
+      });
+      data = res.data;
+      error = res.error;
+    } catch {
+      throw new AiQuotaUnavailableError("AI quota commit failed. Please retry shortly.");
+    }
+    if (error) {
+      throw new AiQuotaUnavailableError("AI quota commit failed. Please retry shortly.");
+    }
+    const row = firstRpcRow(data);
+    if (!row) {
+      throw new AiQuotaUnavailableError("AI quota service returned an empty commit response.");
+    }
+    return {
+      ok: row.ok === true,
+      status: String(row.status || "not_found"),
+      usageDate: typeof row.usage_date === "string" ? row.usage_date : getUtcUsageDate(),
+      usedToday: toNonNegativeInt(row.used_count, 0),
+      remainingToday: toNonNegativeInt(row.remaining_count, 0)
+    };
+  }
+  async refund(params) {
+    const client = this.requireClient();
+    let data;
+    let error = null;
+    try {
+      const res = await client.rpc("refund_ai_daily_quota", {
+        p_user_id: params.tenantUserId,
+        p_request_id: params.requestId
+      });
+      data = res.data;
+      error = res.error;
+    } catch {
+      throw new AiQuotaUnavailableError("AI quota refund failed. Please retry shortly.");
+    }
+    if (error) {
+      throw new AiQuotaUnavailableError("AI quota refund failed. Please retry shortly.");
+    }
+    const row = firstRpcRow(data);
+    if (!row) {
+      throw new AiQuotaUnavailableError("AI quota service returned an empty refund response.");
+    }
+    return {
+      ok: row.ok === true,
+      status: String(row.status || "not_found"),
+      usageDate: typeof row.usage_date === "string" ? row.usage_date : getUtcUsageDate(),
+      usedToday: toNonNegativeInt(row.used_count, 0),
+      remainingToday: toNonNegativeInt(row.remaining_count, 0)
+    };
+  }
+  async getUsage(params) {
+    const client = this.requireClient();
+    const usageDate = params.usageDate || getUtcUsageDate(params.nowMs);
+    let data;
+    let error = null;
+    try {
+      const res = await client.rpc("get_ai_daily_quota_usage", {
+        p_user_id: params.tenantUserId,
+        p_daily_limit: params.dailyLimit,
+        p_usage_date: usageDate
+      });
+      data = res.data;
+      error = res.error;
+    } catch {
+      throw new AiQuotaUnavailableError("Unable to read AI quota usage. Please retry shortly.");
+    }
+    if (error) {
+      throw new AiQuotaUnavailableError("Unable to read AI quota usage. Please retry shortly.");
+    }
+    const row = firstRpcRow(data);
+    if (!row) {
+      throw new AiQuotaUnavailableError("AI quota service returned an empty usage response.");
+    }
+    const dailyLimit = toNonNegativeInt(row.daily_limit, Math.max(0, params.dailyLimit));
+    const usedToday = toNonNegativeInt(row.used_count, 0);
+    const remainingToday = toNonNegativeInt(
+      row.remaining_count,
+      Math.max(0, dailyLimit - usedToday)
+    );
+    return {
+      usageDate: typeof row.usage_date === "string" ? row.usage_date : usageDate,
+      usedToday,
+      remainingToday,
+      dailyLimit
+    };
+  }
+};
+var AiMinuteRateLimiter = class {
   constructor() {
     this.store = /* @__PURE__ */ new Map();
   }
-  getTodayKey(nowMs = Date.now()) {
-    return new Date(nowMs).toISOString().slice(0, 10);
-  }
-  getOrCreate(tenantUserId, nowMs = Date.now()) {
-    const dayKey = this.getTodayKey(nowMs);
-    const existing = this.store.get(tenantUserId);
-    if (!existing || existing.dayKey !== dayKey) {
-      const fresh = {
-        dayKey,
-        countToday: 0,
-        minuteTimestamps: existing ? existing.minuteTimestamps.filter((ts) => nowMs - ts < 6e4) : []
-      };
-      this.store.set(tenantUserId, fresh);
-      return fresh;
-    }
-    existing.minuteTimestamps = existing.minuteTimestamps.filter(
+  tryConsume(tenantUserId, rateLimitPerMinute, nowMs = Date.now()) {
+    const existing = (this.store.get(tenantUserId) ?? []).filter(
       (ts) => nowMs - ts < 6e4
     );
-    return existing;
-  }
-  getSnapshot(tenantUserId, config, nowMs = Date.now()) {
-    const rec = this.getOrCreate(tenantUserId, nowMs);
-    return {
-      usedToday: rec.countToday,
-      remainingToday: Math.max(0, config.dailyLimitPerTenant - rec.countToday),
-      dailyLimit: config.dailyLimitPerTenant
-    };
-  }
-  tryConsume(tenantUserId, config, nowMs = Date.now()) {
-    const rec = this.getOrCreate(tenantUserId, nowMs);
-    if (rec.minuteTimestamps.length >= config.rateLimitPerMinute) {
-      const oldestTs = rec.minuteTimestamps[0] ?? nowMs;
+    if (existing.length >= rateLimitPerMinute) {
+      const oldestTs = existing[0] ?? nowMs;
       const retryAfterSeconds = Math.max(
         1,
         Math.ceil((6e4 - (nowMs - oldestTs)) / 1e3)
       );
-      return {
-        allowed: false,
-        code: "RATE_LIMIT_EXCEEDED",
-        error: `Too many AI requests in a short time. Please wait ${retryAfterSeconds}s before asking again.`,
-        retryAfterSeconds,
-        usedToday: rec.countToday,
-        remainingToday: Math.max(0, config.dailyLimitPerTenant - rec.countToday)
-      };
+      this.store.set(tenantUserId, existing);
+      return { allowed: false, retryAfterSeconds };
     }
-    if (rec.countToday >= config.dailyLimitPerTenant) {
-      return {
-        allowed: false,
-        code: "DAILY_LIMIT_REACHED",
-        error: `Daily AI Assistant limit (${config.dailyLimitPerTenant} requests) reached for this store.`,
-        retryAfterSeconds: 3600,
-        usedToday: rec.countToday,
-        remainingToday: 0
-      };
-    }
-    rec.countToday += 1;
-    rec.minuteTimestamps.push(nowMs);
-    return {
-      allowed: true,
-      usedToday: rec.countToday,
-      remainingToday: Math.max(0, config.dailyLimitPerTenant - rec.countToday)
-    };
+    existing.push(nowMs);
+    this.store.set(tenantUserId, existing);
+    return { allowed: true };
   }
-  refund(tenantUserId, nowMs = Date.now()) {
-    const rec = this.getOrCreate(tenantUserId, nowMs);
-    if (rec.countToday > 0) {
-      rec.countToday -= 1;
-    }
-    if (rec.minuteTimestamps.length > 0) {
-      rec.minuteTimestamps.pop();
+  refund(tenantUserId) {
+    const existing = this.store.get(tenantUserId);
+    if (existing && existing.length > 0) {
+      existing.pop();
     }
   }
 };
@@ -883,7 +1242,6 @@ function validateAiAssistRequestBody(rawBody, maxImageBytes) {
       }
     }
   }
-  const customPermissions = Array.isArray(body.customPermissions) ? body.customPermissions.filter((p) => typeof p === "string").slice(0, 30) : void 0;
   const rawBranchName = typeof body.activeBranchName === "string" ? body.activeBranchName : typeof body.branchName === "string" ? body.branchName : "";
   return {
     ok: true,
@@ -894,17 +1252,19 @@ function validateAiAssistRequestBody(rawBody, maxImageBytes) {
       attachment,
       shopName: typeof body.shopName === "string" ? sanitizeTextForAi(body.shopName, 80) : void 0,
       activeBranchName: rawBranchName ? sanitizeTextForAi(rawBranchName, 60) : void 0,
-      customPermissions,
       stream: body.stream === true
     }
   };
 }
-function buildAiAssistantStatusPayload(tenantUserId, config, tracker) {
-  const usage = tracker.getSnapshot(tenantUserId, config);
-  const available = config.enabled && config.configured && usage.remainingToday > 0;
+function buildAiAssistantStatusPayloadFromUsage(config, usage, options) {
+  const featureEnabled = options?.featureEnabled !== false;
+  const tenantDisabled = usage.dailyLimit === 0;
+  const available = config.enabled && config.configured && featureEnabled && !tenantDisabled && usage.remainingToday > 0;
   let reason;
   if (!config.enabled) {
     reason = "AI Assistant is disabled by server configuration.";
+  } else if (!featureEnabled || tenantDisabled) {
+    reason = "AI Assistant is disabled for this shop by the administrator.";
   } else if (!config.configured) {
     reason = "Server AI provider credentials (OPENROUTER_API_KEY) are not configured. All POS features continue working normally.";
   } else if (usage.remainingToday <= 0) {
@@ -913,7 +1273,7 @@ function buildAiAssistantStatusPayload(tenantUserId, config, tracker) {
   return {
     available,
     configured: config.configured,
-    enabled: config.enabled,
+    enabled: config.enabled && featureEnabled && !tenantDisabled,
     model: config.model,
     dailyLimit: usage.dailyLimit,
     usedToday: usage.usedToday,
@@ -1405,8 +1765,18 @@ var hasValidUrl = typeof supabaseUrl === "string" && supabaseUrl.startsWith("htt
 var hasValidKey = typeof supabaseAnonKey === "string" && supabaseAnonKey.length > 20 && !supabaseAnonKey.includes("YOUR_SUPABASE_ANON_KEY");
 var isSupabaseConfigured = Boolean(hasValidUrl && hasValidKey);
 var activeStaffSessionToken = null;
+function isSupabaseAuthUrl(input) {
+  const rawUrl = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+  try {
+    const base = typeof window !== "undefined" ? window.location.origin : "https://localhost";
+    const parsed = new URL(rawUrl, base);
+    return /\/auth\/v1(?:\/|$)/i.test(parsed.pathname);
+  } catch {
+    return /\/auth\/v1(?:\/|\?|$)/i.test(rawUrl);
+  }
+}
 var staffSessionAwareFetch = (input, init) => {
-  if (!activeStaffSessionToken) {
+  if (!activeStaffSessionToken || isSupabaseAuthUrl(input)) {
     return fetch(input, init);
   }
   const headers = new Headers(init?.headers);
@@ -2559,7 +2929,10 @@ function registerOmnichannelRoutes(app, deps) {
       }
     });
   });
-  app.get("/api/webhooks/whatsapp", (req, res) => {
+  app.get("/api/webhooks/whatsapp", async (req, res) => {
+    if (deps.checkWebhookRateLimit && !await deps.checkWebhookRateLimit(req, res, "webhook_whatsapp")) {
+      return;
+    }
     const { verifyToken } = getWaEnv();
     const mode = String(req.query["hub.mode"] || "");
     const token = String(req.query["hub.verify_token"] || "");
@@ -2573,9 +2946,19 @@ function registerOmnichannelRoutes(app, deps) {
     if (mode === "subscribe" && timingSafeEquals(token, verifyToken)) {
       return res.status(200).type("text/plain").send(challenge);
     }
+    if (deps.logSecurityEvent) {
+      await deps.logSecurityEvent({
+        eventType: "unauthorized_request",
+        req,
+        metadata: { reason: "invalid_whatsapp_verify_token" }
+      });
+    }
     return res.status(403).json({ ok: false, error: "Invalid webhook verification token." });
   });
   app.post("/api/webhooks/whatsapp", async (req, res) => {
+    if (deps.checkWebhookRateLimit && !await deps.checkWebhookRateLimit(req, res, "webhook_whatsapp")) {
+      return;
+    }
     const waEnv = getWaEnv();
     const rawBody = req.rawBody;
     const sigHeader = req.header("x-hub-signature-256");
@@ -2587,6 +2970,13 @@ function registerOmnichannelRoutes(app, deps) {
     }
     const payloadBytes = rawBody ?? Buffer.from(JSON.stringify(req.body || {}), "utf8");
     if (!verifyWhatsAppSignature(payloadBytes, sigHeader, waEnv.appSecret)) {
+      if (deps.logSecurityEvent) {
+        await deps.logSecurityEvent({
+          eventType: "unauthorized_request",
+          req,
+          metadata: { reason: "invalid_whatsapp_webhook_signature" }
+        });
+      }
       return res.status(401).json({ ok: false, error: "Invalid X-Hub-Signature-256." });
     }
     const body = req.body;
@@ -3665,31 +4055,118 @@ var import_node_crypto2 = __toESM(require("node:crypto"), 1);
 var DEFAULT_SHOPIFY_SCOPES = "read_orders,read_products,write_inventory";
 var DEFAULT_SHOPIFY_API_VERSION = "2025-01";
 var EPHEMERAL_DEV_ENCRYPTION_SECRET = import_node_crypto2.default.randomBytes(32).toString("hex");
-function resolveEncryptionKeyBytes(env) {
-  const raw = env?.encryptionKey || process.env.INTEGRATION_ENCRYPTION_KEY || process.env.STAFF_SESSION_SECRET || process.env.SUPABASE_SERVICE_ROLE_KEY || EPHEMERAL_DEV_ENCRYPTION_SECRET;
-  return import_node_crypto2.default.createHash("sha256").update(raw, "utf8").digest();
+var warnedMissingIntegrationKey = false;
+function deriveEncryptionKey(rawSecret) {
+  const key = import_node_crypto2.default.createHmac("sha256", rawSecret).update("smartbitz:integration-encryption:v2").digest();
+  const keyId = import_node_crypto2.default.createHash("sha256").update(`key-id:${rawSecret}`, "utf8").digest("hex").slice(0, 8);
+  return { key, keyId };
+}
+function deriveLegacyV1Key(rawSecret) {
+  return import_node_crypto2.default.createHash("sha256").update(rawSecret, "utf8").digest();
+}
+var MissingIntegrationEncryptionKeyError = class extends Error {
+  constructor(message = "INTEGRATION_ENCRYPTION_KEY must be configured in production.") {
+    super(message);
+    this.code = "SECURITY_CONFIG_MISSING";
+    this.status = 503;
+    this.name = "MissingIntegrationEncryptionKeyError";
+  }
+};
+function isProductionEnv() {
+  return process.env.NODE_ENV === "production" || Boolean(process.env.VERCEL);
+}
+function resolvePrimaryRawEncryptionSecret(env) {
+  const explicit = (env?.encryptionKey ?? process.env.INTEGRATION_ENCRYPTION_KEY ?? "").trim();
+  const isStrong = explicit.length >= 16 && !explicit.includes("YOUR_") && !explicit.includes("CHANGE_ME");
+  if (isStrong) {
+    return explicit;
+  }
+  if (isProductionEnv()) {
+    throw new MissingIntegrationEncryptionKeyError(
+      "INTEGRATION_ENCRYPTION_KEY must be configured (minimum 16 characters) in production."
+    );
+  }
+  if (!warnedMissingIntegrationKey && process.env.NODE_ENV !== "test") {
+    warnedMissingIntegrationKey = true;
+    console.warn(
+      "[SmartBitz Security] INTEGRATION_ENCRYPTION_KEY is not configured for local development. Using an ephemeral in-memory key."
+    );
+  }
+  return EPHEMERAL_DEV_ENCRYPTION_SECRET;
+}
+function resolvePreviousRawEncryptionSecrets(env) {
+  const out = [];
+  if (Array.isArray(env?.previousEncryptionKeys)) {
+    for (const k of env.previousEncryptionKeys) {
+      const clean = String(k || "").trim();
+      if (clean && !out.includes(clean)) out.push(clean);
+    }
+  }
+  const rawPrevEnv = (process.env.INTEGRATION_ENCRYPTION_KEY_PREVIOUS || "").trim();
+  if (rawPrevEnv) {
+    for (const k of rawPrevEnv.split(",")) {
+      const clean = k.trim();
+      if (clean && !out.includes(clean)) out.push(clean);
+    }
+  }
+  if (!env?.encryptionKey && !process.env.INTEGRATION_ENCRYPTION_KEY) {
+    const legacyStaff = (process.env.STAFF_SESSION_SECRET || "").trim();
+    const legacySvc = (process.env.SUPABASE_SERVICE_ROLE_KEY || "").trim();
+    if (legacyStaff && !out.includes(legacyStaff)) out.push(legacyStaff);
+    if (legacySvc && !out.includes(legacySvc)) out.push(legacySvc);
+  }
+  return out;
 }
 function encryptIntegrationSecret(plaintext, env) {
-  const key = resolveEncryptionKeyBytes(env);
+  const { key, keyId } = deriveEncryptionKey(resolvePrimaryRawEncryptionSecret(env));
   const iv = import_node_crypto2.default.randomBytes(12);
   const cipher = import_node_crypto2.default.createCipheriv("aes-256-gcm", key, iv);
   const encrypted = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()]);
   const tag = cipher.getAuthTag();
-  return `v1:${iv.toString("base64")}:${tag.toString("base64")}:${encrypted.toString("base64")}`;
+  return `v2:${keyId}:${iv.toString("base64")}:${tag.toString("base64")}:${encrypted.toString("base64")}`;
 }
 function decryptIntegrationSecret(ciphertext, env) {
   const parts = String(ciphertext || "").split(":");
-  if (parts.length !== 4 || parts[0] !== "v1") {
-    throw new Error("Invalid encrypted credential envelope.");
+  const primaryRaw = resolvePrimaryRawEncryptionSecret(env);
+  const previousRaws = resolvePreviousRawEncryptionSecrets(env);
+  const allRaws = [primaryRaw, ...previousRaws.filter((k) => k !== primaryRaw)];
+  if (parts.length === 5 && parts[0] === "v2") {
+    const [, keyId, ivB64, tagB64, dataB64] = parts;
+    const iv = Buffer.from(ivB64, "base64");
+    const tag = Buffer.from(tagB64, "base64");
+    const data = Buffer.from(dataB64, "base64");
+    const derived = allRaws.map((raw) => deriveEncryptionKey(raw));
+    const ordered = [
+      ...derived.filter((entry) => entry.keyId === keyId),
+      ...derived.filter((entry) => entry.keyId !== keyId)
+    ];
+    for (const candidate of ordered) {
+      try {
+        const decipher = import_node_crypto2.default.createDecipheriv("aes-256-gcm", candidate.key, iv);
+        decipher.setAuthTag(tag);
+        const decrypted = Buffer.concat([decipher.update(data), decipher.final()]);
+        return decrypted.toString("utf8");
+      } catch {
+      }
+    }
+    throw new Error("Unable to decrypt integration credentials with configured key ring.");
   }
-  const key = resolveEncryptionKeyBytes(env);
-  const iv = Buffer.from(parts[1], "base64");
-  const tag = Buffer.from(parts[2], "base64");
-  const data = Buffer.from(parts[3], "base64");
-  const decipher = import_node_crypto2.default.createDecipheriv("aes-256-gcm", key, iv);
-  decipher.setAuthTag(tag);
-  const decrypted = Buffer.concat([decipher.update(data), decipher.final()]);
-  return decrypted.toString("utf8");
+  if (parts.length === 4 && parts[0] === "v1") {
+    const iv = Buffer.from(parts[1], "base64");
+    const tag = Buffer.from(parts[2], "base64");
+    const data = Buffer.from(parts[3], "base64");
+    for (const raw of allRaws) {
+      try {
+        const decipher = import_node_crypto2.default.createDecipheriv("aes-256-gcm", deriveLegacyV1Key(raw), iv);
+        decipher.setAuthTag(tag);
+        const decrypted = Buffer.concat([decipher.update(data), decipher.final()]);
+        return decrypted.toString("utf8");
+      } catch {
+      }
+    }
+    throw new Error("Unable to decrypt legacy v1 integration credentials with configured key ring.");
+  }
+  throw new Error("Invalid encrypted credential envelope.");
 }
 function sha256Hex(input) {
   return import_node_crypto2.default.createHash("sha256").update(input, "utf8").digest("hex");
@@ -4064,6 +4541,7 @@ function registerExternalIntegrationRoutes(app, deps) {
     shopifyScopes: deps.env?.shopifyScopes ?? process.env.SHOPIFY_SCOPES ?? DEFAULT_SHOPIFY_SCOPES,
     shopifyApiVersion: deps.env?.shopifyApiVersion ?? process.env.SHOPIFY_API_VERSION ?? DEFAULT_SHOPIFY_API_VERSION,
     encryptionKey: deps.env?.encryptionKey ?? process.env.INTEGRATION_ENCRYPTION_KEY,
+    previousEncryptionKeys: deps.env?.previousEncryptionKeys,
     whatsappAccessToken: deps.env?.whatsappAccessToken ?? process.env.WHATSAPP_ACCESS_TOKEN,
     whatsappPhoneNumberId: deps.env?.whatsappPhoneNumberId ?? process.env.WHATSAPP_PHONE_NUMBER_ID,
     allowUnsafeTestUrls: deps.env?.allowUnsafeTestUrls ?? false
@@ -5333,6 +5811,9 @@ window.close();
     });
   });
   app.post("/api/integrations/shopify/webhooks", async (req, res) => {
+    if (deps.checkWebhookRateLimit && !await deps.checkWebhookRateLimit(req, res, "webhook_integration")) {
+      return;
+    }
     const env = getEnvConfig();
     const rawBody = req.rawBody ?? JSON.stringify(req.body ?? {});
     const hmacHeader = req.header("x-shopify-hmac-sha256") || "";
@@ -5343,6 +5824,13 @@ window.close();
       return res.status(503).json({ ok: false, error: "Shopify webhook secret not configured." });
     }
     if (!verifyShopifyWebhookHmac(rawBody, hmacHeader, env.shopifyApiSecret)) {
+      if (deps.logSecurityEvent) {
+        await deps.logSecurityEvent({
+          eventType: "unauthorized_request",
+          req,
+          metadata: { reason: "invalid_shopify_webhook_hmac" }
+        });
+      }
       return res.status(401).json({ ok: false, error: "Invalid Shopify webhook HMAC signature." });
     }
     if (!shopDomain) {
@@ -5421,6 +5909,9 @@ window.close();
     return res.status(imp.deduplicated ? 200 : 201).json(imp);
   });
   app.post("/api/integrations/woocommerce/webhooks", async (req, res) => {
+    if (deps.checkWebhookRateLimit && !await deps.checkWebhookRateLimit(req, res, "webhook_integration")) {
+      return;
+    }
     const rawBody = req.rawBody ?? JSON.stringify(req.body ?? {});
     const sigHeader = req.header("x-wc-webhook-signature") || "";
     const topic = String(req.header("x-wc-webhook-topic") || "").trim().toLowerCase();
@@ -5515,6 +6006,9 @@ window.close();
     return res.status(imp.deduplicated ? 200 : 201).json(imp);
   });
   app.post("/api/integrations/custom/webhooks/orders", async (req, res) => {
+    if (deps.checkWebhookRateLimit && !await deps.checkWebhookRateLimit(req, res, "webhook_integration")) {
+      return;
+    }
     const rawBody = req.rawBody ?? JSON.stringify(req.body ?? {});
     const apiKeyHeader = String(req.header("x-smartbitz-key") || "").trim();
     const signatureHeader = req.header("x-smartbitz-signature") || "";
@@ -6057,6 +6551,723 @@ function registerSecurityAuthRoutes(app, deps) {
   });
 }
 
+// serverSecurityCore.ts
+var import_node_crypto4 = __toESM(require("node:crypto"), 1);
+function sha256Hex2(value) {
+  return import_node_crypto4.default.createHash("sha256").update(value, "utf8").digest("hex");
+}
+function isProductionRuntime(env = process.env) {
+  return env.NODE_ENV === "production" || Boolean(env.VERCEL);
+}
+var MissingSecuritySecretError = class extends Error {
+  constructor(message = "Required server security secret is missing or invalid.") {
+    super(message);
+    this.code = "SECURITY_CONFIG_MISSING";
+    this.status = 503;
+    this.name = "MissingSecuritySecretError";
+  }
+};
+function isValidIpLiteral(candidate) {
+  return Boolean(candidate && candidate.length <= 64 && /^[a-fA-F0-9.:]+$/.test(candidate));
+}
+function getClientIp(req) {
+  const vercelForwarded = req.header("x-vercel-forwarded-for");
+  if (vercelForwarded) {
+    const first = vercelForwarded.split(",")[0]?.trim() || "";
+    if (isValidIpLiteral(first)) {
+      return first;
+    }
+  }
+  const expressIp = (req.ip || "").replace(/^::ffff:/, "").trim();
+  if (isValidIpLiteral(expressIp) && expressIp !== "127.0.0.1" && expressIp !== "::1") {
+    return expressIp;
+  }
+  const realIp = (req.header("x-real-ip") || "").trim();
+  if (isValidIpLiteral(realIp)) {
+    return realIp;
+  }
+  const forwarded = req.header("x-forwarded-for");
+  if (forwarded) {
+    const parts = forwarded.split(",").map((part) => part.trim()).filter((part) => isValidIpLiteral(part));
+    if (parts.length > 0) {
+      return parts[parts.length - 1];
+    }
+  }
+  const remote = (req.socket?.remoteAddress || req.ip || "unknown").replace(/^::ffff:/, "");
+  return remote.slice(0, 64);
+}
+function hashIdentifier(raw) {
+  return sha256Hex2(raw.trim().toLowerCase()).slice(0, 32);
+}
+function clampInt2(raw, fallback, min, max) {
+  const num = Number(raw);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.min(max, Math.max(min, Math.floor(num)));
+}
+function isMissingSecurityObjectError(err) {
+  if (!err) return false;
+  return err.code === "PGRST202" || err.code === "PGRST205" || err.code === "42883" || err.code === "42P01" || err.code === "42703" || /Could not find the (function|table|column)|relation .* does not exist|function .* does not exist|column .* does not exist/i.test(
+    err.message || ""
+  );
+}
+var FORBIDDEN_KEY_PATTERN = /pass(word|phrase)?|pin(_?(code|hash|salt|secret))?|token|jwt|secret|api_?key|authorization|cookie|credential|encryption_?key|service_?role|bearer|sbz_/i;
+function sanitizeSecretStrings(input) {
+  return input.replace(/Bearer\s+[A-Za-z0-9._\-+/=]+/gi, "Bearer [REDACTED]").replace(/\bsbz_[A-Za-z0-9._\-]+/gi, "sbz_[REDACTED]").replace(/\beyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+/g, "[REDACTED_JWT]").replace(/\b(sk|pk|whsec|re|shpat|shpca|ck|cs)_[A-Za-z0-9_\-]{6,}/gi, "$1_[REDACTED]").replace(/\bpbkdf2_sha256\$[^\s"']+/gi, "[REDACTED_HASH]").slice(0, 500);
+}
+function sanitizeSecurityMetadata(raw, depth = 0) {
+  if (!raw || typeof raw !== "object" || depth > 3) return {};
+  const clean = {};
+  for (const [key, value] of Object.entries(raw)) {
+    if (FORBIDDEN_KEY_PATTERN.test(key)) {
+      continue;
+    }
+    if (value === null || value === void 0) {
+      clean[key] = null;
+    } else if (typeof value === "boolean" || typeof value === "number") {
+      clean[key] = Number.isNaN(value) ? null : value;
+    } else if (typeof value === "string") {
+      clean[key] = sanitizeSecretStrings(value);
+    } else if (Array.isArray(value)) {
+      clean[key] = value.slice(0, 20).map(
+        (item) => typeof item === "string" ? sanitizeSecretStrings(item) : typeof item === "number" || typeof item === "boolean" ? item : "[item]"
+      );
+    } else if (typeof value === "object") {
+      clean[key] = sanitizeSecurityMetadata(value, depth + 1);
+    }
+  }
+  return clean;
+}
+var SecurityEventMonitor = class {
+  constructor(deps) {
+    this.events = [];
+    this.adminSupabase = deps?.adminSupabase ?? null;
+    this.nowMs = deps?.nowMs ?? (() => Date.now());
+    this.maxEvents = deps?.maxInMemoryEvents ?? 500;
+    this.disableConsoleLog = Boolean(deps?.disableConsoleLog);
+  }
+  async log(input) {
+    const severity = input.severity ?? (input.eventType === "session_violation" || input.eventType === "unauthorized_admin_access" || input.eventType === "csrf_violation" ? "critical" : input.eventType === "login_succeeded" ? "info" : "warning");
+    const record = {
+      id: import_node_crypto4.default.randomUUID(),
+      event_type: input.eventType,
+      severity,
+      user_id: input.userId ?? null,
+      ip_hash: input.ip ? hashIdentifier(input.ip) : null,
+      route: sanitizeSecretStrings(String(input.route || "unknown")).slice(0, 160),
+      metadata: sanitizeSecurityMetadata(input.metadata),
+      created_at: new Date(this.nowMs()).toISOString()
+    };
+    this.events.unshift(record);
+    if (this.events.length > this.maxEvents) {
+      this.events.length = this.maxEvents;
+    }
+    if (!this.disableConsoleLog && severity !== "info" && process.env.NODE_ENV !== "test") {
+      console.warn("[SmartBitz SecurityEvent]", {
+        eventType: record.event_type,
+        severity: record.severity,
+        route: record.route,
+        userId: record.user_id ? record.user_id.slice(0, 8) + "\u2026" : null,
+        ipHash: record.ip_hash ? record.ip_hash.slice(0, 12) : null,
+        metadata: record.metadata
+      });
+    }
+    if (this.adminSupabase) {
+      try {
+        await this.adminSupabase.from("security_events").insert(record);
+      } catch {
+      }
+    }
+    return record;
+  }
+  getRecent(filter) {
+    const limit = Math.min(200, Math.max(1, filter?.limit ?? 50));
+    return this.events.filter((e) => {
+      if (filter?.userId && e.user_id !== filter.userId) return false;
+      if (filter?.eventType && e.event_type !== filter.eventType) return false;
+      return true;
+    }).slice(0, limit);
+  }
+};
+var RATE_LIMIT_RULES = {
+  AUTH_LOGIN_IP: { scope: "auth_login_ip", maxRequests: 10, windowSeconds: 60 },
+  AUTH_LOGIN_EMAIL: { scope: "auth_login_email", maxRequests: 8, windowSeconds: 60 },
+  AUTH_RECOVERY_IP: { scope: "auth_recovery_ip", maxRequests: 5, windowSeconds: 300 },
+  AUTH_RECOVERY_EMAIL: { scope: "auth_recovery_email", maxRequests: 3, windowSeconds: 300 },
+  STAFF_PIN: { scope: "staff_pin", maxRequests: 8, windowSeconds: 60 },
+  APP_PIN: { scope: "app_pin", maxRequests: 10, windowSeconds: 60 },
+  AI_ASSIST: { scope: "ai_assist", maxRequests: 12, windowSeconds: 60 },
+  SUBSCRIPTIONS: { scope: "subscriptions", maxRequests: 15, windowSeconds: 60 },
+  WHATSAPP_SEND: { scope: "whatsapp_send", maxRequests: 25, windowSeconds: 60 },
+  WEBHOOK_WHATSAPP: { scope: "webhook_whatsapp", maxRequests: 60, windowSeconds: 60 },
+  WEBHOOK_INTEGRATION: { scope: "webhook_integration", maxRequests: 60, windowSeconds: 60 },
+  ADMIN_API: { scope: "admin_api", maxRequests: 30, windowSeconds: 60 },
+  SECURITY_API: { scope: "security_api", maxRequests: 20, windowSeconds: 60 }
+};
+var SharedRateLimiter = class {
+  constructor(deps) {
+    this.buckets = /* @__PURE__ */ new Map();
+    this.rpcUnavailableUntilMs = 0;
+    this.adminSupabase = deps?.adminSupabase ?? null;
+    this.nowMs = deps?.nowMs ?? (() => Date.now());
+    this.maxBuckets = deps?.maxBuckets ?? 2e4;
+  }
+  pruneExpired(now) {
+    if (this.buckets.size < this.maxBuckets) return;
+    for (const [k, v] of this.buckets.entries()) {
+      if (now >= v.resetAtMs) {
+        this.buckets.delete(k);
+      }
+    }
+    if (this.buckets.size >= this.maxBuckets) {
+      const dropCount = Math.ceil(this.maxBuckets * 0.2);
+      let i = 0;
+      for (const k of this.buckets.keys()) {
+        this.buckets.delete(k);
+        if (++i >= dropCount) break;
+      }
+    }
+  }
+  consumeMemory(key, maxRequests, windowSeconds) {
+    const now = this.nowMs();
+    const windowMs = windowSeconds * 1e3;
+    const existing = this.buckets.get(key);
+    if (!existing || now >= existing.resetAtMs) {
+      this.pruneExpired(now);
+      const resetAtMs = now + windowMs;
+      this.buckets.set(key, { count: 1, resetAtMs });
+      return {
+        allowed: true,
+        remaining: Math.max(0, maxRequests - 1),
+        resetAtMs,
+        retryAfterSeconds: 0,
+        source: "memory"
+      };
+    }
+    if (existing.count >= maxRequests) {
+      const retryAfterSeconds = Math.max(1, Math.ceil((existing.resetAtMs - now) / 1e3));
+      return {
+        allowed: false,
+        remaining: 0,
+        resetAtMs: existing.resetAtMs,
+        retryAfterSeconds,
+        source: "memory"
+      };
+    }
+    existing.count += 1;
+    return {
+      allowed: true,
+      remaining: Math.max(0, maxRequests - existing.count),
+      resetAtMs: existing.resetAtMs,
+      retryAfterSeconds: 0,
+      source: "memory"
+    };
+  }
+  async consume(rule, identifier) {
+    const safeKey = `${rule.scope}:${hashIdentifier(identifier)}`;
+    const now = this.nowMs();
+    if (this.adminSupabase && now >= this.rpcUnavailableUntilMs) {
+      try {
+        const { data, error } = await this.adminSupabase.rpc("consume_rate_limit", {
+          p_key: safeKey,
+          p_max_requests: rule.maxRequests,
+          p_window_seconds: rule.windowSeconds
+        });
+        if (!error && data && typeof data === "object") {
+          const row = data;
+          const resetAtMs = row.reset_at ? new Date(row.reset_at).getTime() : now + rule.windowSeconds * 1e3;
+          return {
+            allowed: Boolean(row.allowed),
+            remaining: Math.max(0, Number(row.remaining ?? 0)),
+            resetAtMs: Number.isFinite(resetAtMs) ? resetAtMs : now + rule.windowSeconds * 1e3,
+            retryAfterSeconds: Math.max(0, Number(row.retry_after_seconds ?? 0)),
+            source: "supabase"
+          };
+        }
+        if (error && isMissingSecurityObjectError(error)) {
+          this.rpcUnavailableUntilMs = now + 5 * 6e4;
+        }
+      } catch {
+        this.rpcUnavailableUntilMs = now + 6e4;
+      }
+    }
+    return this.consumeMemory(safeKey, rule.maxRequests, rule.windowSeconds);
+  }
+};
+function setRateLimitHeaders(res, result, limit) {
+  res.setHeader("X-RateLimit-Limit", String(limit));
+  res.setHeader("X-RateLimit-Remaining", String(result.remaining));
+  res.setHeader("X-RateLimit-Reset", String(Math.ceil(result.resetAtMs / 1e3)));
+  if (!result.allowed) {
+    res.setHeader("Retry-After", String(Math.max(1, result.retryAfterSeconds)));
+  }
+}
+function resolveLoginLockoutConfig(env = process.env) {
+  return {
+    maxAttempts: clampInt2(env.LOGIN_MAX_ATTEMPTS, 5, 3, 15),
+    lockoutSeconds: clampInt2(env.LOGIN_LOCKOUT_SECONDS, 900, 60, 3600),
+    windowSeconds: 900
+  };
+}
+function resolveStaffPinLockoutConfig(env = process.env) {
+  return {
+    maxAttempts: clampInt2(env.STAFF_PIN_MAX_ATTEMPTS, 5, 3, 15),
+    lockoutSeconds: clampInt2(env.STAFF_PIN_LOCKOUT_SECONDS, 300, 60, 3600),
+    windowSeconds: 600
+  };
+}
+var AttemptLockoutTracker = class {
+  constructor(deps) {
+    this.entries = /* @__PURE__ */ new Map();
+    this.rpcUnavailableUntilMs = 0;
+    this.scope = deps.scope;
+    this.adminSupabase = deps.adminSupabase ?? null;
+    this.nowMs = deps.nowMs ?? (() => Date.now());
+  }
+  toKey(identifier) {
+    return `${this.scope}:${hashIdentifier(identifier)}`;
+  }
+  async getStatus(identifier, config) {
+    const key = this.toKey(identifier);
+    const now = this.nowMs();
+    if (this.adminSupabase && now >= this.rpcUnavailableUntilMs) {
+      try {
+        const { data, error } = await this.adminSupabase.rpc("get_login_lockout_status", {
+          p_key: key,
+          p_max_attempts: config.maxAttempts
+        });
+        if (!error && data && typeof data === "object") {
+          const row = data;
+          const attempts = Number(row.attempts ?? 0);
+          return {
+            locked: Boolean(row.locked),
+            attempts,
+            remainingAttempts: Math.max(0, config.maxAttempts - attempts),
+            lockedUntilMs: row.locked_until ? new Date(row.locked_until).getTime() : null,
+            retryAfterSeconds: Math.max(0, Number(row.retry_after_seconds ?? 0))
+          };
+        }
+        if (error && isMissingSecurityObjectError(error)) {
+          this.rpcUnavailableUntilMs = now + 5 * 6e4;
+        }
+      } catch {
+        this.rpcUnavailableUntilMs = now + 6e4;
+      }
+    }
+    const existing = this.entries.get(key);
+    if (!existing) {
+      return {
+        locked: false,
+        attempts: 0,
+        remainingAttempts: config.maxAttempts,
+        lockedUntilMs: null,
+        retryAfterSeconds: 0
+      };
+    }
+    if (existing.lockedUntilMs && now < existing.lockedUntilMs) {
+      return {
+        locked: true,
+        attempts: existing.attempts,
+        remainingAttempts: 0,
+        lockedUntilMs: existing.lockedUntilMs,
+        retryAfterSeconds: Math.max(1, Math.ceil((existing.lockedUntilMs - now) / 1e3))
+      };
+    }
+    if (existing.lockedUntilMs && now >= existing.lockedUntilMs) {
+      this.entries.delete(key);
+      return {
+        locked: false,
+        attempts: 0,
+        remainingAttempts: config.maxAttempts,
+        lockedUntilMs: null,
+        retryAfterSeconds: 0
+      };
+    }
+    if (now - existing.windowStartMs > config.windowSeconds * 1e3) {
+      this.entries.delete(key);
+      return {
+        locked: false,
+        attempts: 0,
+        remainingAttempts: config.maxAttempts,
+        lockedUntilMs: null,
+        retryAfterSeconds: 0
+      };
+    }
+    return {
+      locked: false,
+      attempts: existing.attempts,
+      remainingAttempts: Math.max(0, config.maxAttempts - existing.attempts),
+      lockedUntilMs: null,
+      retryAfterSeconds: 0
+    };
+  }
+  async recordFailure(identifier, config) {
+    const key = this.toKey(identifier);
+    const now = this.nowMs();
+    if (this.adminSupabase && now >= this.rpcUnavailableUntilMs) {
+      try {
+        const { data, error } = await this.adminSupabase.rpc("record_failed_login_attempt", {
+          p_key: key,
+          p_max_attempts: config.maxAttempts,
+          p_window_seconds: config.windowSeconds,
+          p_lockout_seconds: config.lockoutSeconds
+        });
+        if (!error && data && typeof data === "object") {
+          const row = data;
+          const attempts = Number(row.attempts ?? 1);
+          return {
+            locked: Boolean(row.locked),
+            attempts,
+            remainingAttempts: Math.max(0, config.maxAttempts - attempts),
+            lockedUntilMs: row.locked_until ? new Date(row.locked_until).getTime() : null,
+            retryAfterSeconds: Math.max(0, Number(row.retry_after_seconds ?? 0))
+          };
+        }
+        if (error && isMissingSecurityObjectError(error)) {
+          this.rpcUnavailableUntilMs = now + 5 * 6e4;
+        }
+      } catch {
+        this.rpcUnavailableUntilMs = now + 6e4;
+      }
+    }
+    const existing = this.entries.get(key);
+    if (!existing || now - existing.windowStartMs > config.windowSeconds * 1e3 || existing.lockedUntilMs && now >= existing.lockedUntilMs) {
+      const lockedUntilMs = 1 >= config.maxAttempts ? now + config.lockoutSeconds * 1e3 : null;
+      this.entries.set(key, { attempts: 1, windowStartMs: now, lockedUntilMs });
+      return {
+        locked: Boolean(lockedUntilMs),
+        attempts: 1,
+        remainingAttempts: Math.max(0, config.maxAttempts - 1),
+        lockedUntilMs,
+        retryAfterSeconds: lockedUntilMs ? config.lockoutSeconds : 0
+      };
+    }
+    existing.attempts += 1;
+    if (existing.attempts >= config.maxAttempts) {
+      existing.lockedUntilMs = now + config.lockoutSeconds * 1e3;
+      return {
+        locked: true,
+        attempts: existing.attempts,
+        remainingAttempts: 0,
+        lockedUntilMs: existing.lockedUntilMs,
+        retryAfterSeconds: config.lockoutSeconds
+      };
+    }
+    return {
+      locked: false,
+      attempts: existing.attempts,
+      remainingAttempts: Math.max(0, config.maxAttempts - existing.attempts),
+      lockedUntilMs: null,
+      retryAfterSeconds: 0
+    };
+  }
+  async clear(identifier) {
+    const key = this.toKey(identifier);
+    this.entries.delete(key);
+    if (this.adminSupabase && this.nowMs() >= this.rpcUnavailableUntilMs) {
+      try {
+        await this.adminSupabase.rpc("clear_login_attempts", { p_key: key });
+      } catch {
+      }
+    }
+  }
+};
+var EPHEMERAL_STAFF_SIGNING_SECRET = import_node_crypto4.default.randomBytes(32).toString("hex");
+var warnedMissingStaffSecret = false;
+function resolveStaffSessionSecret(override) {
+  const rawEnv = (override ?? process.env.STAFF_SESSION_SECRET ?? "").trim();
+  const serviceRoleKey = (process.env.SUPABASE_SERVICE_ROLE_KEY ?? "").trim();
+  const reusesServiceRoleKey = Boolean(serviceRoleKey && rawEnv && rawEnv === serviceRoleKey);
+  const isStrongConfigured = rawEnv.length >= 16 && !rawEnv.includes("YOUR_") && !rawEnv.includes("CHANGE_ME") && !reusesServiceRoleKey;
+  if (isStrongConfigured) {
+    return {
+      key: import_node_crypto4.default.createHmac("sha256", rawEnv).update("smartbitz:staff-session:v2").digest(),
+      source: "env_secret"
+    };
+  }
+  if (isProductionRuntime()) {
+    throw new MissingSecuritySecretError(
+      reusesServiceRoleKey ? "STAFF_SESSION_SECRET must not reuse SUPABASE_SERVICE_ROLE_KEY." : "STAFF_SESSION_SECRET must be configured (minimum 16 characters) in production."
+    );
+  }
+  if (!warnedMissingStaffSecret && process.env.NODE_ENV !== "test") {
+    warnedMissingStaffSecret = true;
+    console.warn(
+      "[SmartBitz Security] STAFF_SESSION_SECRET is not configured for local development. Using an ephemeral in-memory signing key."
+    );
+  }
+  return {
+    key: import_node_crypto4.default.createHmac("sha256", EPHEMERAL_STAFF_SIGNING_SECRET).update("smartbitz:staff-session:v2").digest(),
+    source: "ephemeral_memory"
+  };
+}
+function resolveStaffSessionTtlMs(env = process.env) {
+  const hours = clampInt2(env.STAFF_SESSION_TTL_HOURS, 12, 1, 24);
+  return hours * 60 * 60 * 1e3;
+}
+var SessionRevocationStore = class {
+  constructor() {
+    this.revokedJtis = /* @__PURE__ */ new Map();
+    this.revokedTokenHashes = /* @__PURE__ */ new Map();
+    this.userRevokedBeforeMs = /* @__PURE__ */ new Map();
+    this.employeeRevokedBeforeMs = /* @__PURE__ */ new Map();
+  }
+  prune(now) {
+    if (this.revokedJtis.size > 5e3) {
+      for (const [k, exp] of this.revokedJtis.entries()) {
+        if (now > exp) this.revokedJtis.delete(k);
+      }
+    }
+    if (this.revokedTokenHashes.size > 5e3) {
+      for (const [k, exp] of this.revokedTokenHashes.entries()) {
+        if (now > exp) this.revokedTokenHashes.delete(k);
+      }
+    }
+  }
+  revokeToken(token, jti, expiresAtMs, nowMs = Date.now()) {
+    this.prune(nowMs);
+    const keepUntil = Math.max(expiresAtMs, nowMs + 6e4);
+    if (token) {
+      this.revokedTokenHashes.set(sha256Hex2(token), keepUntil);
+    }
+    if (jti) {
+      this.revokedJtis.set(jti, keepUntil);
+    }
+  }
+  revokeAllForUser(userId, nowMs = Date.now()) {
+    this.userRevokedBeforeMs.set(userId, nowMs);
+  }
+  revokeAllForEmployee(userId, employeeId, nowMs = Date.now()) {
+    this.employeeRevokedBeforeMs.set(`${userId}:${employeeId}`, nowMs);
+  }
+  isRevoked(params) {
+    const now = params.nowMs ?? Date.now();
+    if (params.token) {
+      const exp = this.revokedTokenHashes.get(sha256Hex2(params.token));
+      if (exp && now <= exp) return true;
+    }
+    if (params.jti) {
+      const exp = this.revokedJtis.get(params.jti);
+      if (exp && now <= exp) return true;
+    }
+    if (typeof params.issuedAtMs === "number") {
+      const userCutoff = this.userRevokedBeforeMs.get(params.userId);
+      if (userCutoff && params.issuedAtMs <= userCutoff) return true;
+      if (params.employeeId) {
+        const empCutoff = this.employeeRevokedBeforeMs.get(`${params.userId}:${params.employeeId}`);
+        if (empCutoff && params.issuedAtMs <= empCutoff) return true;
+      }
+    }
+    return false;
+  }
+};
+var COOKIE_NAME_STAFF_SESSION = "sbz_staff_session";
+function buildSecureStaffCookie(token, maxAgeSeconds, isSecure) {
+  const parts = [
+    `${COOKIE_NAME_STAFF_SESSION}=${encodeURIComponent(token)}`,
+    "Path=/api",
+    `Max-Age=${Math.max(0, Math.floor(maxAgeSeconds))}`,
+    "HttpOnly",
+    isSecure ? "SameSite=None" : "SameSite=Lax"
+  ];
+  if (isSecure) {
+    parts.push("Secure");
+    parts.push("Partitioned");
+  }
+  return parts.join("; ");
+}
+function clearSecureStaffCookie(isSecure) {
+  return buildSecureStaffCookie("", 0, isSecure);
+}
+function parseOrigin(raw) {
+  const clean = (raw || "").trim();
+  if (!clean || clean === "MY_APP_URL") return "";
+  try {
+    return new URL(clean).origin;
+  } catch {
+    return "";
+  }
+}
+function resolveAllowedOrigins(req) {
+  const allowed = /* @__PURE__ */ new Set();
+  const appOrigin = parseOrigin(process.env.APP_URL);
+  if (appOrigin) allowed.add(appOrigin);
+  const viteApiOrigin = parseOrigin(process.env.VITE_API_ORIGIN);
+  if (viteApiOrigin) allowed.add(viteApiOrigin);
+  const extra = (process.env.ALLOWED_ORIGINS || "").split(",").map((s) => parseOrigin(s)).filter(Boolean);
+  for (const origin of extra) allowed.add(origin);
+  const forwardedHost = (req.header("x-forwarded-host") || req.header("host") || "").split(",")[0]?.trim();
+  if (forwardedHost && /^[a-zA-Z0-9._:\-]+$/.test(forwardedHost)) {
+    const proto = (req.header("x-forwarded-proto") || req.protocol || "http").split(",")[0]?.trim() || "http";
+    const hostOrigin = parseOrigin(`${proto}://${forwardedHost}`);
+    if (hostOrigin) allowed.add(hostOrigin);
+  }
+  return allowed;
+}
+function isLoopbackOrigin(origin) {
+  return /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/i.test(origin);
+}
+function isHttpsRequest(req) {
+  const forwardedProto = (req.header("x-forwarded-proto") || "").split(",")[0]?.trim().toLowerCase();
+  if (forwardedProto === "https") return true;
+  if (forwardedProto === "http") return false;
+  return req.secure;
+}
+function buildAppContentSecurityPolicy(req) {
+  const extraConnectOrigins = [];
+  const appOrigin = parseOrigin(process.env.APP_URL);
+  if (appOrigin) extraConnectOrigins.push(appOrigin);
+  const apiOrigin = parseOrigin(process.env.VITE_API_ORIGIN);
+  if (apiOrigin) extraConnectOrigins.push(apiOrigin);
+  const supabaseOrigin = parseOrigin(process.env.VITE_SUPABASE_URL || process.env.SUPABASE_URL);
+  if (supabaseOrigin) {
+    extraConnectOrigins.push(supabaseOrigin);
+    extraConnectOrigins.push(supabaseOrigin.replace(/^https:/, "wss:"));
+  }
+  const connectSrc = [
+    "'self'",
+    "https://*.supabase.co",
+    "wss://*.supabase.co",
+    "https://graph.facebook.com",
+    "https://fonts.googleapis.com",
+    "https://fonts.gstatic.com",
+    ...Array.from(new Set(extraConnectOrigins))
+  ].join(" ");
+  const isLocal = !isHttpsRequest(req) && /^(127\.0\.0\.1|localhost)(:\d+)?$/i.test(req.header("host") || "");
+  return [
+    "default-src 'self'",
+    "script-src 'self' 'unsafe-inline'",
+    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+    "font-src 'self' https://fonts.gstatic.com data:",
+    "img-src 'self' data: blob: https:",
+    `connect-src ${connectSrc}${isLocal ? " http://127.0.0.1:* http://localhost:* ws://127.0.0.1:* ws://localhost:*" : ""}`,
+    "worker-src 'self' blob:",
+    "manifest-src 'self'",
+    "object-src 'none'",
+    "base-uri 'self'",
+    "frame-ancestors 'self' https://*.google.com https://*.usercontent.goog https://*.run.app"
+  ].join("; ");
+}
+var CSRF_EXEMPT_PREFIXES = [
+  "/api/webhooks/",
+  "/api/integrations/shopify/webhooks",
+  "/api/integrations/woocommerce/webhooks",
+  "/api/integrations/custom/webhooks",
+  "/api/storefront/"
+];
+var SENSITIVE_NO_STORE_PREFIXES = [
+  "/api/auth/",
+  "/api/admin/",
+  "/api/staff/",
+  "/api/security/",
+  "/api/subscriptions/",
+  "/api/rbac/"
+];
+function createHttpSecurityMiddleware(monitor) {
+  return (req, res, next) => {
+    const pathname = req.path || req.originalUrl || "";
+    const isApi = pathname.startsWith("/api/");
+    const method = req.method.toUpperCase();
+    const isSecure = isHttpsRequest(req);
+    const requestOrigin = typeof req.headers.origin === "string" ? req.headers.origin.trim() : "";
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
+    res.setHeader(
+      "Permissions-Policy",
+      "camera=(self), microphone=(), geolocation=(), payment=(), usb=()"
+    );
+    res.setHeader("X-DNS-Prefetch-Control", "off");
+    res.setHeader("Cross-Origin-Opener-Policy", "same-origin-allow-popups");
+    res.setHeader("Cross-Origin-Resource-Policy", "cross-origin");
+    if (isSecure) {
+      res.setHeader("Strict-Transport-Security", "max-age=31536000; includeSubDomains; preload");
+    }
+    if (isApi) {
+      res.setHeader("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'");
+      res.setHeader("X-Frame-Options", "DENY");
+      if (SENSITIVE_NO_STORE_PREFIXES.some((prefix) => pathname.startsWith(prefix))) {
+        res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, private");
+        res.setHeader("Pragma", "no-cache");
+      }
+    } else {
+      res.setHeader("Content-Security-Policy", buildAppContentSecurityPolicy(req));
+    }
+    const allowedOrigins = resolveAllowedOrigins(req);
+    const originAllowed = !requestOrigin || isLoopbackOrigin(requestOrigin) || allowedOrigins.has(requestOrigin);
+    if (requestOrigin && originAllowed) {
+      res.setHeader("Access-Control-Allow-Origin", requestOrigin);
+      res.setHeader("Vary", "Origin");
+      res.setHeader("Access-Control-Allow-Credentials", "true");
+      res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS");
+      res.setHeader(
+        "Access-Control-Allow-Headers",
+        "Content-Type, Authorization, x-staff-session, x-requested-with"
+      );
+      res.setHeader(
+        "Access-Control-Expose-Headers",
+        "X-RateLimit-Limit, X-RateLimit-Remaining, X-RateLimit-Reset, Retry-After"
+      );
+      if (method === "OPTIONS") {
+        return res.status(204).end();
+      }
+    } else if (requestOrigin && !originAllowed && isApi) {
+      const isExemptWebhook = CSRF_EXEMPT_PREFIXES.some((prefix) => pathname.startsWith(prefix));
+      if (!isExemptWebhook && ["POST", "PUT", "PATCH", "DELETE", "OPTIONS"].includes(method)) {
+        void monitor.log({
+          eventType: "cors_violation",
+          severity: "warning",
+          ip: getClientIp(req),
+          route: pathname,
+          metadata: { method, originHost: requestOrigin.slice(0, 120) }
+        });
+        return res.status(403).json({ error: "Cross-origin request blocked by security policy." });
+      }
+    }
+    if (isApi && ["POST", "PUT", "PATCH", "DELETE"].includes(method)) {
+      const isExempt = CSRF_EXEMPT_PREFIXES.some((prefix) => pathname.startsWith(prefix));
+      if (!isExempt) {
+        const hasCookies = Boolean(req.header("cookie"));
+        const hasCustomHeader = Boolean(
+          req.header("authorization") || req.header("x-staff-session") || req.header("x-requested-with")
+        );
+        if (hasCookies && !requestOrigin && !hasCustomHeader) {
+          void monitor.log({
+            eventType: "csrf_violation",
+            severity: "critical",
+            ip: getClientIp(req),
+            route: pathname,
+            metadata: { method, reason: "missing_origin_and_custom_header" }
+          });
+          return res.status(403).json({ error: "CSRF validation failed." });
+        }
+        if (requestOrigin && !originAllowed) {
+          void monitor.log({
+            eventType: "csrf_violation",
+            severity: "critical",
+            ip: getClientIp(req),
+            route: pathname,
+            metadata: { method, reason: "origin_mismatch" }
+          });
+          return res.status(403).json({ error: "CSRF validation failed." });
+        }
+      }
+    }
+    return next();
+  };
+}
+function extractValidPasswordResetRedirect(raw, req) {
+  if (typeof raw !== "string" || !raw.trim()) {
+    const appOrigin = parseOrigin(process.env.APP_URL);
+    return appOrigin || void 0;
+  }
+  const parsedOrigin = parseOrigin(raw);
+  if (!parsedOrigin) return void 0;
+  const allowed = resolveAllowedOrigins(req);
+  if (allowed.has(parsedOrigin) || isLoopbackOrigin(parsedOrigin)) {
+    return parsedOrigin;
+  }
+  return void 0;
+}
+
 // serverApp.ts
 function isRpcMissingError(message) {
   return /PGRST202|Could not find the function/i.test(message || "");
@@ -6073,7 +7284,7 @@ function timingSafePinEquals(a, b) {
   const bufA = Buffer.from(a);
   const bufB = Buffer.from(b);
   if (bufA.length !== bufB.length) return false;
-  return import_node_crypto4.default.timingSafeEqual(bufA, bufB);
+  return import_node_crypto5.default.timingSafeEqual(bufA, bufB);
 }
 function normalizeEmployeeRole(value) {
   const raw = String(value ?? "").trim().toLowerCase();
@@ -6127,7 +7338,9 @@ var SUPABASE_SERVICE_ROLE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY || "";
 var WHATSAPP_ACCESS_TOKEN = process.env.WHATSAPP_ACCESS_TOKEN || "";
 var WHATSAPP_PHONE_NUMBER_ID = process.env.WHATSAPP_PHONE_NUMBER_ID || "";
 var WHATSAPP_API_VERSION = process.env.WHATSAPP_API_VERSION || "v20.0";
-var SESSION_SIGNING_KEY = process.env.STAFF_SESSION_SECRET || SUPABASE_SERVICE_ROLE_KEY || import_node_crypto4.default.randomBytes(32).toString("hex");
+function getStaffSessionSigningKey() {
+  return resolveStaffSessionSecret().key;
+}
 var hasPublicSupabase = SUPABASE_URL.startsWith("https://") && !SUPABASE_URL.includes("YOUR_PROJECT_REF") && SUPABASE_ANON_KEY.length > 20 && !SUPABASE_ANON_KEY.includes("YOUR_SUPABASE_ANON_KEY");
 var hasServiceRole = hasPublicSupabase && SUPABASE_SERVICE_ROLE_KEY.length > 20 && !SUPABASE_SERVICE_ROLE_KEY.includes("YOUR_");
 var adminSupabase = hasServiceRole ? (0, import_supabase_js3.createClient)(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, {
@@ -6151,7 +7364,7 @@ function extractBearerToken(req) {
   const match = /^Bearer\s+(.+)$/i.exec(raw.trim());
   return match ? match[1].trim() : null;
 }
-var DEFAULT_INITIAL_FOUNDER_EMAIL = "bc260436573@vu.edu.pk";
+var DEFAULT_INITIAL_FOUNDER_EMAIL = "";
 function stripZeroWidthChars(value) {
   return value.replace(/[\u200B-\u200D\uFEFF]/g, "");
 }
@@ -6176,8 +7389,8 @@ function resolveFounderEmailConfig(rawEnvValue = process.env.INITIAL_FOUNDER_EMA
     };
   }
   return {
-    effectiveFounderEmail: DEFAULT_INITIAL_FOUNDER_EMAIL,
-    founderEmailSource: "default_fallback",
+    effectiveFounderEmail: "",
+    founderEmailSource: "unconfigured",
     rawEnvHadSurroundingQuotes,
     rawEnvHadWhitespace
   };
@@ -6233,7 +7446,7 @@ var platformAuditMemoryLog = [];
 var unmigratedStatusOverlay = /* @__PURE__ */ new Map();
 async function recordSaasAuditLog(client, entry) {
   const full = {
-    id: `saas-audit-${import_node_crypto4.default.randomUUID()}`,
+    id: `saas-audit-${import_node_crypto5.default.randomUUID()}`,
     ...entry,
     created_at: (/* @__PURE__ */ new Date()).toISOString()
   };
@@ -6352,7 +7565,9 @@ async function verifyIsExplicitSuperAdminWithDiagnostics(user, overrides) {
     diagnostics.domainsMatch = comparison.domainsMatch;
     diagnostics.localPartsMatch = comparison.localPartsMatch;
     diagnostics.emailComparisonSummary = comparison.emailComparisonSummary;
-    if (diagnostics.emailMatchesFounder && diagnostics.emailConfirmed) {
+    if (!founderConfig.effectiveFounderEmail) {
+      diagnostics.founderProvisioningBlockedReason = "founder_email_unconfigured";
+    } else if (diagnostics.emailMatchesFounder && diagnostics.emailConfirmed) {
       diagnostics.founderProvisioningAttempted = true;
       try {
         const { error: metaErr } = await effectiveAdminClient.auth.admin.updateUserById(user.id, {
@@ -6421,8 +7636,29 @@ async function verifyIsExplicitSuperAdmin(user) {
   const result = await verifyIsExplicitSuperAdminWithDiagnostics(user);
   return result.isSuperAdmin;
 }
-async function checkTenantOperationalAccess(user) {
-  const client = adminSupabase ?? createUserScopedSupabase(user.jwt);
+var StaffSessionUnavailableError = class extends Error {
+  constructor(message = "Staff security verification service is temporarily unavailable.") {
+    super(message);
+    this.code = "STAFF_SECURITY_UNAVAILABLE";
+    this.httpStatus = 503;
+    this.name = "StaffSessionUnavailableError";
+  }
+};
+var EntitlementsUnavailableError = class extends Error {
+  constructor(message = "Tenant entitlements service is temporarily unavailable.") {
+    super(message);
+    this.code = "ENTITLEMENTS_UNAVAILABLE";
+    this.httpStatus = 503;
+    this.name = "EntitlementsUnavailableError";
+  }
+};
+function parseEnforceSubscriptionExpiry(raw = process.env.ENFORCE_SUBSCRIPTION_EXPIRY) {
+  const normalized = String(raw ?? "").trim().toLowerCase();
+  return ["true", "1", "yes", "on"].includes(normalized);
+}
+async function checkTenantOperationalAccess(user, deps) {
+  const effectiveAdmin = deps && "adminClient" in deps ? deps.adminClient : adminSupabase;
+  const client = effectiveAdmin ?? createUserScopedSupabase(user.jwt);
   if (!client) return { allowed: true };
   let subRow = null;
   const primary = await client.from("subscriptions").select("is_blocked, status, suspended_reason, expires_at").eq("user_id", user.id).maybeSingle();
@@ -6446,143 +7682,429 @@ async function checkTenantOperationalAccess(user) {
       reason
     };
   }
+  const enforceExpiry = deps?.enforceExpiry ?? parseEnforceSubscriptionExpiry();
+  if (enforceExpiry && typeof subRow?.expires_at === "string" && subRow.expires_at.trim()) {
+    const expiresMs = Date.parse(subRow.expires_at);
+    const nowMs = deps?.nowMs ?? Date.now();
+    if (Number.isFinite(expiresMs) && expiresMs <= nowMs) {
+      return {
+        allowed: false,
+        status: "active",
+        expired: true,
+        reason: "Subscription expired. Please renew your plan to continue."
+      };
+    }
+  }
   return { allowed: true, status: "active" };
 }
+var defaultSessionRevocations = new SessionRevocationStore();
 function signStaffToken(payload) {
-  const body = Buffer.from(JSON.stringify(payload)).toString("base64url");
-  const sig = import_node_crypto4.default.createHmac("sha256", SESSION_SIGNING_KEY).update(body).digest("base64url");
+  const now = Date.now();
+  const normalized = {
+    ver: 2,
+    uid: payload.uid,
+    shop: payload.shop || payload.uid,
+    empId: payload.empId,
+    role: payload.role,
+    iat: payload.iat ?? now,
+    exp: payload.exp,
+    jti: payload.jti || import_node_crypto5.default.randomBytes(16).toString("hex")
+  };
+  const body = Buffer.from(JSON.stringify(normalized)).toString("base64url");
+  const sig = import_node_crypto5.default.createHmac("sha256", getStaffSessionSigningKey()).update(body).digest("base64url");
   return `sbz_${body}.${sig}`;
 }
-function verifySignedStaffToken(token, expectedUserId) {
-  if (!token.startsWith("sbz_")) return null;
+function verifySignedStaffToken(token, expectedUserId, revocationStore = defaultSessionRevocations, nowMs = Date.now()) {
+  if (!token || !token.startsWith("sbz_")) return null;
   const rest = token.slice(4);
   const dotIdx = rest.indexOf(".");
   if (dotIdx <= 0) return null;
   const body = rest.slice(0, dotIdx);
   const sig = rest.slice(dotIdx + 1);
-  const expectedSig = import_node_crypto4.default.createHmac("sha256", SESSION_SIGNING_KEY).update(body).digest("base64url");
+  const expectedSig = import_node_crypto5.default.createHmac("sha256", getStaffSessionSigningKey()).update(body).digest("base64url");
   const a = Buffer.from(sig);
   const b = Buffer.from(expectedSig);
-  if (a.length !== b.length || !import_node_crypto4.default.timingSafeEqual(a, b)) {
+  if (a.length !== b.length || !import_node_crypto5.default.timingSafeEqual(a, b)) {
     return null;
   }
   try {
-    const parsed = JSON.parse(Buffer.from(body, "base64url").toString("utf8"));
+    const parsed = JSON.parse(
+      Buffer.from(body, "base64url").toString("utf8")
+    );
+    if (!parsed || typeof parsed !== "object") return null;
     if (parsed.uid !== expectedUserId) return null;
-    if (typeof parsed.exp !== "number" || Date.now() > parsed.exp) return null;
+    if (parsed.shop && parsed.shop !== expectedUserId) return null;
+    if (!parsed.empId || typeof parsed.empId !== "string") return null;
+    if (typeof parsed.exp !== "number" || nowMs > parsed.exp) return null;
+    if (typeof parsed.iat === "number" && parsed.iat > nowMs + 6e4) return null;
     if (!["admin", "manager", "cashier"].includes(parsed.role)) return null;
+    if (revocationStore.isRevoked({
+      token,
+      jti: parsed.jti,
+      userId: parsed.uid,
+      employeeId: parsed.empId,
+      issuedAtMs: parsed.iat,
+      nowMs
+    })) {
+      return null;
+    }
     return parsed;
   } catch {
     return null;
   }
 }
-async function isStaffPinLockEnabledForUser(user) {
-  const client = adminSupabase ?? createUserScopedSupabase(user.jwt);
+function decodeStaffTokenUnverifiedForRevocation(token) {
+  if (!token || !token.startsWith("sbz_")) return null;
+  const rest = token.slice(4);
+  const dotIdx = rest.indexOf(".");
+  if (dotIdx <= 0) return null;
+  try {
+    return JSON.parse(
+      Buffer.from(rest.slice(0, dotIdx), "base64url").toString("utf8")
+    );
+  } catch {
+    return null;
+  }
+}
+async function isStaffPinLockEnabledForUser(user, adminClientOverride) {
+  const effectiveAdmin = adminClientOverride !== void 0 ? adminClientOverride : adminSupabase;
+  const client = effectiveAdmin ?? createUserScopedSupabase(user.jwt);
   if (!client) return false;
   try {
     const { data, error } = await client.from("store_settings").select("staff_pin_lock_enabled").eq("user_id", user.id).maybeSingle();
     if (error) {
-      return false;
+      if (isMissingColumnError(error) || isTableMissingError(error)) {
+        return false;
+      }
+      throw new StaffSessionUnavailableError(
+        "Unable to verify store staff PIN lock settings. Please retry."
+      );
     }
     return Boolean(
       data?.staff_pin_lock_enabled
     );
-  } catch {
-    return false;
+  } catch (err) {
+    if (err instanceof StaffSessionUnavailableError) throw err;
+    throw new StaffSessionUnavailableError(
+      "Unable to verify store staff PIN lock settings. Please retry."
+    );
+  }
+}
+async function loadEmployeeStateFromDb(client, userId, employeeId) {
+  if (!client || !employeeId) return { customPermissions: [], deactivated: false };
+  try {
+    const { data, error } = await client.from("employees").select("custom_permissions, is_active").eq("user_id", userId).eq("id", employeeId).maybeSingle();
+    if (error) {
+      if (isMissingColumnError(error) || isTableMissingError(error)) {
+        return { customPermissions: [], deactivated: false };
+      }
+      throw new StaffSessionUnavailableError(
+        "Unable to verify staff account status. Please retry."
+      );
+    }
+    if (!data) return { customPermissions: [], deactivated: false };
+    const row = data;
+    if (row.is_active === false) {
+      return { customPermissions: [], deactivated: true };
+    }
+    return {
+      customPermissions: sanitizeCustomPermissions(row.custom_permissions),
+      deactivated: false
+    };
+  } catch (err) {
+    if (err instanceof StaffSessionUnavailableError) throw err;
+    throw new StaffSessionUnavailableError(
+      "Unable to verify staff account status. Please retry."
+    );
   }
 }
 async function resolveVerifiedStaffRole(req, user, deps) {
   const token = (req.header("x-staff-session") || "").trim();
+  const revocationStore = deps?.revocationStore ?? defaultSessionRevocations;
+  const effectiveAdmin = deps?.adminClient !== void 0 ? deps.adminClient : adminSupabase;
   if (token) {
     if (deps?.verifyTokenOverride) {
-      return deps.verifyTokenOverride(token, user);
+      const resolved = await deps.verifyTokenOverride(token, user);
+      return {
+        role: resolved.role,
+        employeeId: resolved.employeeId,
+        customPermissions: sanitizeCustomPermissions(resolved.customPermissions)
+      };
     }
-    const signed = verifySignedStaffToken(token, user.id);
-    if (signed) {
-      return { role: signed.role, employeeId: signed.empId };
-    }
-    if (adminSupabase) {
-      const { data, error } = await adminSupabase.from("staff_sessions").select("role, employee_id, expires_at").eq("token", token).eq("user_id", user.id).maybeSingle();
-      if (!error && data && new Date(data.expires_at).getTime() > Date.now()) {
-        return { role: data.role, employeeId: data.employee_id };
+    let signed = null;
+    try {
+      signed = verifySignedStaffToken(token, user.id, revocationStore);
+    } catch (err) {
+      if (err instanceof MissingSecuritySecretError) {
+        if (deps?.monitor) {
+          void deps.monitor.log({
+            eventType: "session_violation",
+            severity: "critical",
+            userId: user.id,
+            ip: getClientIp(req),
+            route: req.path,
+            metadata: { reason: "missing_staff_session_secret" }
+          });
+        }
+        throw err;
       }
-      return { role: null, employeeId: null };
+      signed = null;
+    }
+    if (signed) {
+      if (effectiveAdmin && signed.jti) {
+        try {
+          const { data: revData, error: revErr } = await effectiveAdmin.from("staff_sessions").select("revoked_at, expires_at").eq("jti", signed.jti).eq("user_id", user.id).maybeSingle();
+          if (!revErr && revData) {
+            const revRow = revData;
+            const dbExpMs = revRow.expires_at ? new Date(String(revRow.expires_at)).getTime() : NaN;
+            if (revRow.revoked_at) {
+              revocationStore.revokeToken(token, signed.jti, signed.exp);
+              if (deps?.monitor) {
+                void deps.monitor.log({
+                  eventType: "session_violation",
+                  userId: user.id,
+                  ip: getClientIp(req),
+                  route: req.path,
+                  metadata: { reason: "cross_instance_revoked_jti" }
+                });
+              }
+              return { role: null, employeeId: null, customPermissions: [] };
+            }
+            if (Number.isFinite(dbExpMs) && dbExpMs <= Date.now()) {
+              return { role: null, employeeId: null, customPermissions: [] };
+            }
+          } else if (revErr && !isMissingColumnError(revErr) && !isTableMissingError(revErr)) {
+            throw new StaffSessionUnavailableError(
+              "Unable to verify staff session revocation status. Please retry."
+            );
+          }
+        } catch (err) {
+          if (err instanceof StaffSessionUnavailableError) throw err;
+          throw new StaffSessionUnavailableError(
+            "Unable to verify staff session revocation status. Please retry."
+          );
+        }
+      }
+      const empState = await loadEmployeeStateFromDb(
+        effectiveAdmin ?? createUserScopedSupabase(user.jwt, token),
+        user.id,
+        signed.empId
+      );
+      if (empState.deactivated) {
+        revocationStore.revokeAllForEmployee(user.id, signed.empId);
+        if (deps?.monitor) {
+          void deps.monitor.log({
+            eventType: "session_violation",
+            userId: user.id,
+            ip: getClientIp(req),
+            route: req.path,
+            metadata: { reason: "deactivated_employee_session" }
+          });
+        }
+        return { role: null, employeeId: null, customPermissions: [] };
+      }
+      return { role: signed.role, employeeId: signed.empId, customPermissions: empState.customPermissions };
+    }
+    if (effectiveAdmin) {
+      if (revocationStore.isRevoked({ token, userId: user.id })) {
+        if (deps?.monitor) {
+          void deps.monitor.log({
+            eventType: "session_violation",
+            userId: user.id,
+            ip: getClientIp(req),
+            route: req.path,
+            metadata: { reason: "revoked_staff_token_replay" }
+          });
+        }
+        return { role: null, employeeId: null, customPermissions: [] };
+      }
+      const { data, error } = await effectiveAdmin.from("staff_sessions").select("role, employee_id, expires_at, revoked_at, created_at").eq("token", token).eq("user_id", user.id).maybeSingle();
+      let sessionRow = data;
+      if (error && isMissingColumnError(error)) {
+        const legacy = await effectiveAdmin.from("staff_sessions").select("role, employee_id, expires_at").eq("token", token).eq("user_id", user.id).maybeSingle();
+        if (legacy.error && !isTableMissingError(legacy.error)) {
+          throw new StaffSessionUnavailableError(
+            "Unable to verify staff session record. Please retry."
+          );
+        }
+        sessionRow = legacy.error ? null : legacy.data;
+      } else if (error && !isTableMissingError(error)) {
+        throw new StaffSessionUnavailableError(
+          "Unable to verify staff session record. Please retry."
+        );
+      } else if (error) {
+        sessionRow = null;
+      }
+      if (sessionRow) {
+        const revokedAt = sessionRow.revoked_at;
+        const expiresAtMs = new Date(String(sessionRow.expires_at || "")).getTime();
+        const createdAtMs = sessionRow.created_at ? new Date(String(sessionRow.created_at)).getTime() : void 0;
+        const employeeId = String(sessionRow.employee_id || "");
+        if (revokedAt || revocationStore.isRevoked({
+          token,
+          userId: user.id,
+          employeeId,
+          issuedAtMs: createdAtMs
+        })) {
+          if (deps?.monitor) {
+            void deps.monitor.log({
+              eventType: "session_violation",
+              userId: user.id,
+              ip: getClientIp(req),
+              route: req.path,
+              metadata: { reason: "revoked_db_staff_session_replay" }
+            });
+          }
+          return { role: null, employeeId: null, customPermissions: [] };
+        }
+        if (Number.isFinite(expiresAtMs) && expiresAtMs > Date.now()) {
+          const empState = await loadEmployeeStateFromDb(
+            effectiveAdmin,
+            user.id,
+            employeeId
+          );
+          if (empState.deactivated) {
+            revocationStore.revokeAllForEmployee(user.id, employeeId);
+            return { role: null, employeeId: null, customPermissions: [] };
+          }
+          return { role: sessionRow.role, employeeId, customPermissions: empState.customPermissions };
+        }
+        if (deps?.monitor) {
+          void deps.monitor.log({
+            eventType: "session_expired",
+            userId: user.id,
+            ip: getClientIp(req),
+            route: req.path,
+            metadata: { source: "staff_sessions" }
+          });
+        }
+      } else if (deps?.monitor && token.startsWith("sbz_")) {
+        void deps.monitor.log({
+          eventType: "session_violation",
+          userId: user.id,
+          ip: getClientIp(req),
+          route: req.path,
+          metadata: { reason: "invalid_or_forged_signed_staff_token" }
+        });
+      }
+      return { role: null, employeeId: null, customPermissions: [] };
     }
     const userClient = createUserScopedSupabase(user.jwt, token);
     if (userClient) {
       const { data, error } = await userClient.rpc("current_staff_role");
+      if (error && !isRpcMissingError(error.message)) {
+        throw new StaffSessionUnavailableError(
+          "Unable to verify staff role via database RPC. Please retry."
+        );
+      }
       if (!error && typeof data === "string" && ["admin", "manager", "cashier"].includes(data)) {
-        return { role: data, employeeId: null };
+        return { role: data, employeeId: null, customPermissions: [] };
       }
     }
-    return { role: null, employeeId: null };
+    if (deps?.monitor && token.startsWith("sbz_")) {
+      void deps.monitor.log({
+        eventType: "session_violation",
+        userId: user.id,
+        ip: getClientIp(req),
+        route: req.path,
+        metadata: { reason: "invalid_or_forged_signed_staff_token" }
+      });
+    }
+    return { role: null, employeeId: null, customPermissions: [] };
   }
   const pinLockEnabled = deps?.checkPinLockEnabled ? await deps.checkPinLockEnabled(user) : await isStaffPinLockEnabledForUser(user);
   if (pinLockEnabled) {
-    return { role: null, employeeId: null };
+    return { role: null, employeeId: null, customPermissions: [] };
   }
-  return { role: "admin", employeeId: null };
+  return { role: "admin", employeeId: null, customPermissions: [] };
 }
-async function issueFallbackStaffToken(userId, employeeId, role) {
-  const expiresMs = Date.now() + 12 * 60 * 60 * 1e3;
+async function issueFallbackStaffToken(userId, employeeId, role, req, adminClientOverride) {
+  const effectiveAdmin = adminClientOverride !== void 0 ? adminClientOverride : adminSupabase;
+  const nowMs = Date.now();
+  const expiresMs = nowMs + resolveStaffSessionTtlMs();
   const expiresAt = new Date(expiresMs).toISOString();
+  const jti = import_node_crypto5.default.randomBytes(16).toString("hex");
   const signedToken = signStaffToken({
     uid: userId,
+    shop: userId,
     empId: employeeId,
     role,
-    exp: expiresMs
+    iat: nowMs,
+    exp: expiresMs,
+    jti,
+    ver: 2
   });
-  if (adminSupabase) {
+  if (effectiveAdmin) {
     try {
-      const dbToken = import_node_crypto4.default.randomBytes(24).toString("hex");
-      const { error } = await adminSupabase.from("staff_sessions").insert({
+      const dbToken = import_node_crypto5.default.randomBytes(32).toString("hex");
+      const baseInsert = {
         token: dbToken,
         user_id: userId,
         employee_id: employeeId,
         role,
         expires_at: expiresAt
-      });
+      };
+      const extendedInsert = {
+        ...baseInsert,
+        jti,
+        ip_hash: req ? hashIdentifier(getClientIp(req)) : null,
+        user_agent_hash: req ? hashIdentifier(req.header("user-agent") || "") : null
+      };
+      let { error } = await effectiveAdmin.from("staff_sessions").insert(extendedInsert);
+      if (error && isMissingColumnError(error)) {
+        const retry = await effectiveAdmin.from("staff_sessions").insert(baseInsert);
+        error = retry.error;
+      }
       if (!error) {
-        return { token: dbToken, signedToken, expiresAt };
+        return { token: dbToken, signedToken, expiresAt, jti };
       }
     } catch {
     }
   }
-  return { token: signedToken, signedToken, expiresAt };
+  return { token: signedToken, signedToken, expiresAt, jti };
 }
 function createPosExpressApp(options) {
   const app = (0, import_express.default)();
-  const aiUsageTracker = new AiUsageTracker();
+  app.disable("x-powered-by");
+  app.set("trust proxy", 1);
+  const effectiveAdminSupabase = options?.adminSupabaseOverride !== void 0 ? options.adminSupabaseOverride : adminSupabase;
+  const enforceSubscriptionExpiry = options?.enforceSubscriptionExpiryOverride ?? parseEnforceSubscriptionExpiry();
+  const aiMinuteLimiter = new AiMinuteRateLimiter();
+  const aiQuotaStore = options?.aiQuotaStoreOverride ?? new SupabaseAiQuotaStore(effectiveAdminSupabase);
   const aiHowToCache = new SafePosHowToCache();
-  app.use((req, res, next) => {
-    const requestOrigin = typeof req.headers.origin === "string" ? req.headers.origin.trim() : "";
-    if (requestOrigin) {
-      const configuredAppOrigin = (() => {
-        const raw = (process.env.APP_URL || "").trim();
-        if (!raw || raw === "MY_APP_URL") return "";
-        try {
-          return new URL(raw).origin;
-        } catch {
-          return "";
+  const nowFn = options?.securityNowMsOverride ?? (() => Date.now());
+  const securityMonitor = options?.securityMonitorOverride ?? new SecurityEventMonitor({ adminSupabase: effectiveAdminSupabase, nowMs: nowFn });
+  const rateLimiter = options?.rateLimiterOverride ?? new SharedRateLimiter({ adminSupabase: effectiveAdminSupabase, nowMs: nowFn });
+  const sessionRevocations = options?.sessionRevocationStoreOverride ?? defaultSessionRevocations;
+  const loginLockout = options?.loginLockoutTrackerOverride ?? new AttemptLockoutTracker({ scope: "auth_login", adminSupabase: effectiveAdminSupabase, nowMs: nowFn });
+  const staffPinLockout = options?.staffPinLockoutTrackerOverride ?? new AttemptLockoutTracker({ scope: "staff_pin", adminSupabase: effectiveAdminSupabase, nowMs: nowFn });
+  const enforceRateLimit = async (req, res, rule, identifier, userId) => {
+    const result = await rateLimiter.consume(rule, identifier);
+    setRateLimitHeaders(res, result, rule.maxRequests);
+    if (!result.allowed) {
+      void securityMonitor.log({
+        eventType: "rate_limit_exceeded",
+        severity: "warning",
+        userId: userId ?? null,
+        ip: getClientIp(req),
+        route: req.path,
+        metadata: {
+          scope: rule.scope,
+          retryAfterSeconds: result.retryAfterSeconds,
+          source: result.source
         }
-      })();
-      const isLoopbackOrigin = /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/i.test(requestOrigin);
-      const isAllowedConfiguredOrigin = Boolean(configuredAppOrigin) && requestOrigin === configuredAppOrigin;
-      if (isLoopbackOrigin || isAllowedConfiguredOrigin) {
-        res.setHeader("Access-Control-Allow-Origin", requestOrigin);
-        res.setHeader("Vary", "Origin");
-        res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS");
-        res.setHeader(
-          "Access-Control-Allow-Headers",
-          "Content-Type, Authorization, x-staff-session, x-requested-with"
-        );
-        if (req.method.toUpperCase() === "OPTIONS") {
-          return res.status(204).end();
-        }
-      }
+      });
+      res.status(429).json({
+        ok: false,
+        code: "RATE_LIMIT_EXCEEDED",
+        retryAfterSeconds: result.retryAfterSeconds,
+        error: `Too many requests. Please wait ${result.retryAfterSeconds}s and try again.`
+      });
+      return false;
     }
-    return next();
-  });
+    return true;
+  };
+  app.use(createHttpSecurityMiddleware(securityMonitor));
   app.use(
     [
       "/api/webhooks/whatsapp",
@@ -6600,12 +8122,342 @@ function createPosExpressApp(options) {
   app.use("/api/ai/assist", import_express.default.json({ limit: "8mb" }));
   app.use(import_express.default.json({ limit: "1mb" }));
   const authenticateReq = options?.authenticateOverride ?? authenticateSupabaseRequest;
-  const checkOpAccess = options?.tenantAccessOverride ?? checkTenantOperationalAccess;
-  const checkStaffPinLockEnabled = options?.staffPinLockEnabledOverride ?? isStaffPinLockEnabledForUser;
+  const verifySuperAdmin = options?.verifySuperAdminOverride ?? ((user) => verifyIsExplicitSuperAdminWithDiagnostics(user, {
+    adminClient: effectiveAdminSupabase
+  }).then((r) => r.isSuperAdmin));
+  const checkOpAccess = options?.tenantAccessOverride ?? ((user) => checkTenantOperationalAccess(user, {
+    adminClient: effectiveAdminSupabase,
+    enforceExpiry: enforceSubscriptionExpiry,
+    nowMs: nowFn()
+  }));
+  const checkStaffPinLockEnabled = options?.staffPinLockEnabledOverride ?? ((user) => isStaffPinLockEnabledForUser(user, effectiveAdminSupabase));
+  const getTenantEntitlements = async (user) => {
+    if (options?.tenantEntitlementsOverride) {
+      return options.tenantEntitlementsOverride(user);
+    }
+    const client = effectiveAdminSupabase ?? createUserScopedSupabase(user.jwt);
+    if (!client) {
+      return { featureFlags: {}, aiDailyLimit: null };
+    }
+    try {
+      const { data, error } = await client.from("subscriptions").select("feature_flags, ai_daily_limit").eq("user_id", user.id).maybeSingle();
+      if (error) {
+        if (isMissingColumnError(error) || isTableMissingError(error)) {
+          return { featureFlags: {}, aiDailyLimit: null };
+        }
+        throw new EntitlementsUnavailableError();
+      }
+      if (!data) {
+        return { featureFlags: {}, aiDailyLimit: null };
+      }
+      const row = data;
+      const limitCheck = normalizeAiDailyLimit(row.ai_daily_limit);
+      return {
+        featureFlags: parseStoredFeatureFlags(row.feature_flags),
+        aiDailyLimit: limitCheck.ok ? limitCheck.value : null
+      };
+    } catch (err) {
+      if (err instanceof EntitlementsUnavailableError) throw err;
+      throw new EntitlementsUnavailableError();
+    }
+  };
   const resolveStaff = options?.staffRoleOverride ?? ((req, user) => resolveVerifiedStaffRole(req, user, {
+    adminClient: effectiveAdminSupabase,
     checkPinLockEnabled: checkStaffPinLockEnabled,
+    revocationStore: sessionRevocations,
+    monitor: securityMonitor,
     verifyTokenOverride: options?.staffTokenVerifyOverride
   }));
+  const resolveStaffSafe = async (req, res, user) => {
+    try {
+      return await resolveStaff(req, user);
+    } catch (err) {
+      if (err instanceof MissingSecuritySecretError) {
+        res.status(503).json({
+          ok: false,
+          allowed: false,
+          code: err.code,
+          error: "Server security configuration is unavailable."
+        });
+        return null;
+      }
+      if (err instanceof StaffSessionUnavailableError) {
+        res.status(503).json({
+          ok: false,
+          allowed: false,
+          code: err.code,
+          retryable: true,
+          error: err.message
+        });
+        return null;
+      }
+      throw err;
+    }
+  };
+  const requireTenantFeature = (featureKey) => {
+    return async (req, res, next) => {
+      const user = await authenticateReq(req);
+      if (!user) {
+        return next();
+      }
+      try {
+        const entitlements = await getTenantEntitlements(user);
+        if (!isFeatureEnabled(entitlements.featureFlags, featureKey)) {
+          return res.status(403).json({
+            ok: false,
+            code: "FEATURE_DISABLED",
+            feature: featureKey,
+            error: `The '${featureKey}' feature is disabled for this shop.`
+          });
+        }
+        return next();
+      } catch (err) {
+        if (err instanceof EntitlementsUnavailableError) {
+          return res.status(503).json({
+            ok: false,
+            code: err.code,
+            retryable: true,
+            error: err.message
+          });
+        }
+        return res.status(503).json({
+          ok: false,
+          code: "ENTITLEMENTS_UNAVAILABLE",
+          retryable: true,
+          error: "Unable to verify feature access for this shop."
+        });
+      }
+    };
+  };
+  app.use("/api/security", async (req, res, next) => {
+    if (req.path === "/events") return next();
+    const ip = getClientIp(req);
+    const rule = req.path.includes("app-pin") ? RATE_LIMIT_RULES.APP_PIN : RATE_LIMIT_RULES.SECURITY_API;
+    const ok = await enforceRateLimit(req, res, rule, `${ip}:${req.path}`);
+    if (!ok) return;
+    return next();
+  });
+  app.post("/api/auth/login", async (req, res) => {
+    const ip = getClientIp(req);
+    if (!await enforceRateLimit(req, res, RATE_LIMIT_RULES.AUTH_LOGIN_IP, ip)) {
+      return;
+    }
+    const rawEmail = typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : "";
+    const password = typeof req.body?.password === "string" ? req.body.password : "";
+    if (!rawEmail || !password || rawEmail.length > 254 || password.length > 256) {
+      return res.status(400).json({ ok: false, error: "Invalid email or password." });
+    }
+    if (!await enforceRateLimit(req, res, RATE_LIMIT_RULES.AUTH_LOGIN_EMAIL, rawEmail)) {
+      return;
+    }
+    const lockoutConfig = resolveLoginLockoutConfig();
+    const lockKeyEmail = `email:${rawEmail}`;
+    const lockKeyEmailIp = `email_ip:${rawEmail}|${ip}`;
+    const [emailLockStatus, emailIpLockStatus] = await Promise.all([
+      loginLockout.getStatus(lockKeyEmail, lockoutConfig),
+      loginLockout.getStatus(lockKeyEmailIp, lockoutConfig)
+    ]);
+    const lockStatus = emailLockStatus.locked ? emailLockStatus : emailIpLockStatus;
+    if (lockStatus.locked) {
+      res.setHeader("Retry-After", String(Math.max(1, lockStatus.retryAfterSeconds)));
+      void securityMonitor.log({
+        eventType: "login_lockout",
+        severity: "warning",
+        ip,
+        route: "/api/auth/login",
+        metadata: { emailHash: hashIdentifier(rawEmail), retryAfterSeconds: lockStatus.retryAfterSeconds }
+      });
+      return res.status(429).json({
+        ok: false,
+        code: "LOGIN_LOCKED",
+        retryAfterSeconds: lockStatus.retryAfterSeconds,
+        error: `Too many failed sign-in attempts. Please wait ${lockStatus.retryAfterSeconds}s and try again.`
+      });
+    }
+    const verifyResult = options?.securityPasswordVerifierOverride ? await options.securityPasswordVerifierOverride(rawEmail, password) : await (async () => {
+      if (!hasPublicSupabase) {
+        return {
+          ok: false,
+          status: 503,
+          error: "Authentication service is not configured on the server."
+        };
+      }
+      try {
+        const ephemeral = (0, import_supabase_js3.createClient)(SUPABASE_URL, SUPABASE_ANON_KEY, {
+          auth: { persistSession: false, autoRefreshToken: false }
+        });
+        const { data, error } = await ephemeral.auth.signInWithPassword({
+          email: rawEmail,
+          password
+        });
+        if (error || !data?.user || !data?.session) {
+          const status = error?.status;
+          if (status && status >= 500) {
+            return {
+              ok: false,
+              status: 503,
+              error: "Authentication service is temporarily unavailable."
+            };
+          }
+          return { ok: false, status: 401, error: "Invalid email or password." };
+        }
+        return {
+          ok: true,
+          user: {
+            id: data.user.id,
+            email: (data.user.email || rawEmail).trim().toLowerCase(),
+            shopName: data.user.user_metadata?.shop_name || "Khaas Retail",
+            emailConfirmed: Boolean(data.user.email_confirmed_at)
+          },
+          session: {
+            access_token: data.session.access_token,
+            refresh_token: data.session.refresh_token,
+            expires_at: data.session.expires_at,
+            token_type: data.session.token_type
+          }
+        };
+      } catch {
+        return {
+          ok: false,
+          status: 503,
+          error: "Authentication service is temporarily unreachable."
+        };
+      }
+    })();
+    if (!verifyResult.ok || !verifyResult.user || !verifyResult.session) {
+      if (verifyResult.status && verifyResult.status >= 500) {
+        return res.status(verifyResult.status).json({
+          ok: false,
+          error: "Authentication service is temporarily unavailable."
+        });
+      }
+      const [nextEmailLock, nextIpLock] = await Promise.all([
+        loginLockout.recordFailure(lockKeyEmail, lockoutConfig),
+        loginLockout.recordFailure(lockKeyEmailIp, lockoutConfig)
+      ]);
+      const nextLock = nextEmailLock.locked ? nextEmailLock : nextIpLock;
+      void securityMonitor.log({
+        eventType: nextLock.locked ? "login_lockout" : "login_failed",
+        severity: "warning",
+        ip,
+        route: "/api/auth/login",
+        metadata: {
+          emailHash: hashIdentifier(rawEmail),
+          attempts: nextLock.attempts,
+          locked: nextLock.locked
+        }
+      });
+      if (nextLock.locked) {
+        res.setHeader("Retry-After", String(Math.max(1, nextLock.retryAfterSeconds)));
+        return res.status(429).json({
+          ok: false,
+          code: "LOGIN_LOCKED",
+          retryAfterSeconds: nextLock.retryAfterSeconds,
+          error: `Too many failed sign-in attempts. Please wait ${nextLock.retryAfterSeconds}s and try again.`
+        });
+      }
+      return res.status(401).json({ ok: false, error: "Invalid email or password." });
+    }
+    await Promise.all([
+      loginLockout.clear(lockKeyEmail),
+      loginLockout.clear(lockKeyEmailIp)
+    ]);
+    void securityMonitor.log({
+      eventType: "login_succeeded",
+      severity: "info",
+      userId: verifyResult.user.id,
+      ip,
+      route: "/api/auth/login",
+      metadata: { emailHash: hashIdentifier(rawEmail) }
+    });
+    return res.json({
+      ok: true,
+      user: verifyResult.user,
+      session: verifyResult.session
+    });
+  });
+  app.post("/api/auth/forgot-password", async (req, res) => {
+    const ip = getClientIp(req);
+    if (!await enforceRateLimit(req, res, RATE_LIMIT_RULES.AUTH_RECOVERY_IP, ip)) {
+      return;
+    }
+    const rawEmail = typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : "";
+    const validEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawEmail) && rawEmail.length <= 254;
+    if (validEmail) {
+      if (!await enforceRateLimit(req, res, RATE_LIMIT_RULES.AUTH_RECOVERY_EMAIL, rawEmail)) {
+        return;
+      }
+    }
+    const redirectTo = extractValidPasswordResetRedirect(req.body?.redirectTo, req);
+    if (validEmail) {
+      try {
+        if (options?.passwordRecoveryOverride) {
+          await options.passwordRecoveryOverride(rawEmail, redirectTo);
+        } else if (hasPublicSupabase) {
+          const ephemeral = (0, import_supabase_js3.createClient)(SUPABASE_URL, SUPABASE_ANON_KEY, {
+            auth: { persistSession: false, autoRefreshToken: false }
+          });
+          await ephemeral.auth.resetPasswordForEmail(
+            rawEmail,
+            redirectTo ? { redirectTo } : void 0
+          );
+        }
+      } catch {
+      }
+      void securityMonitor.log({
+        eventType: "password_recovery_requested",
+        severity: "info",
+        ip,
+        route: "/api/auth/forgot-password",
+        metadata: { emailHash: hashIdentifier(rawEmail) }
+      });
+    }
+    return res.json({
+      ok: true,
+      message: "If an account exists for this email, a password reset link has been sent."
+    });
+  });
+  app.get("/api/security/events", async (req, res) => {
+    const user = await authenticateReq(req);
+    if (!user) {
+      return res.status(401).json({ ok: false, error: "Authentication required." });
+    }
+    if (!await enforceRateLimit(req, res, RATE_LIMIT_RULES.ADMIN_API, `${user.id}:${getClientIp(req)}`, user.id)) {
+      return;
+    }
+    const staff = await resolveStaffSafe(req, res, user);
+    if (!staff) return;
+    const isSuperAdmin = await verifyIsExplicitSuperAdmin(user);
+    if (!isSuperAdmin && staff.role !== "admin") {
+      void securityMonitor.log({
+        eventType: "unauthorized_admin_access",
+        severity: "critical",
+        userId: user.id,
+        ip: getClientIp(req),
+        route: "/api/security/events",
+        metadata: { role: staff.role || "none" }
+      });
+      return res.status(403).json({ ok: false, error: "Admin access required." });
+    }
+    const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 50));
+    if (effectiveAdminSupabase) {
+      let query = effectiveAdminSupabase.from("security_events").select("id, event_type, severity, user_id, ip_hash, route, metadata, created_at").order("created_at", { ascending: false }).limit(limit);
+      if (!isSuperAdmin) {
+        query = query.eq("user_id", user.id);
+      }
+      const { data, error } = await query;
+      if (!error && Array.isArray(data)) {
+        return res.json({ ok: true, events: data });
+      }
+    }
+    return res.json({
+      ok: true,
+      events: securityMonitor.getRecent({
+        userId: isSuperAdmin ? void 0 : user.id,
+        limit
+      })
+    });
+  });
   app.get("/api/health", (_req, res) => {
     const aiConfig = resolveAiAssistantConfig(options?.aiEnv);
     res.json({
@@ -6621,6 +8473,9 @@ function createPosExpressApp(options) {
     if (!user) {
       return res.status(401).json({ error: "Authentication required.", isSuperAdmin: false });
     }
+    if (!await enforceRateLimit(req, res, RATE_LIMIT_RULES.ADMIN_API, `${user.id}:${getClientIp(req)}`, user.id)) {
+      return;
+    }
     const result = await verifyIsExplicitSuperAdminWithDiagnostics(user);
     return res.json({
       isSuperAdmin: result.isSuperAdmin,
@@ -6628,16 +8483,109 @@ function createPosExpressApp(options) {
       diagnostics: result.diagnostics
     });
   });
-  app.get("/api/admin/subscriptions", async (req, res) => {
-    const user = await authenticateSupabaseRequest(req);
+  app.post("/api/subscriptions/ensure", async (req, res) => {
+    const user = await authenticateReq(req);
     if (!user) {
       return res.status(401).json({ error: "Authentication required." });
     }
-    const isSuperAdmin = await verifyIsExplicitSuperAdmin(user);
+    if (!await enforceRateLimit(req, res, RATE_LIMIT_RULES.SUBSCRIPTIONS, `${user.id}:${getClientIp(req)}`, user.id)) {
+      return;
+    }
+    if (!effectiveAdminSupabase) {
+      return res.status(503).json({ error: "Subscription service unavailable on server." });
+    }
+    try {
+      const existing = await effectiveAdminSupabase.from("subscriptions").select("*").eq("user_id", user.id).maybeSingle();
+      if (existing.error) {
+        return res.status(500).json({ error: existing.error.message });
+      }
+      if (existing.data) {
+        return res.json({ ok: true, subscription: existing.data, created: false });
+      }
+      const now = /* @__PURE__ */ new Date();
+      const expiresAt = new Date(now.getTime() + 30 * 24 * 60 * 60 * 1e3);
+      let shopName = "";
+      let verifiedEmail = (user.email || "").trim().toLowerCase();
+      try {
+        const { data: authData } = await effectiveAdminSupabase.auth.admin.getUserById(user.id);
+        if (authData?.user) {
+          if (typeof authData.user.email === "string" && authData.user.email.trim()) {
+            verifiedEmail = authData.user.email.trim().toLowerCase();
+          }
+          if (typeof authData.user.user_metadata?.shop_name === "string") {
+            shopName = authData.user.user_metadata.shop_name.trim().slice(0, 120);
+          }
+        }
+      } catch {
+      }
+      const basePayload = {
+        user_id: user.id,
+        email: verifiedEmail,
+        shop_name: shopName,
+        plan_name: "Trial",
+        expires_at: expiresAt.toISOString(),
+        is_blocked: false,
+        status: "active",
+        trial_ends_at: expiresAt.toISOString(),
+        max_branches: 3,
+        max_employees: 15,
+        payment_history: [],
+        created_at: now.toISOString(),
+        updated_at: now.toISOString()
+      };
+      const insertRes = await effectiveAdminSupabase.from("subscriptions").insert(basePayload).select("*").maybeSingle();
+      if (!insertRes.error && insertRes.data) {
+        return res.status(201).json({ ok: true, subscription: insertRes.data, created: true });
+      }
+      if (insertRes.error?.code === "23505") {
+        const reread = await effectiveAdminSupabase.from("subscriptions").select("*").eq("user_id", user.id).maybeSingle();
+        if (!reread.error && reread.data) {
+          return res.json({ ok: true, subscription: reread.data, created: false });
+        }
+      }
+      if (insertRes.error && isMissingColumnError(insertRes.error)) {
+        const legacyInsert = await effectiveAdminSupabase.from("subscriptions").insert({
+          user_id: user.id,
+          email: verifiedEmail,
+          shop_name: shopName,
+          plan_name: "Trial",
+          expires_at: expiresAt.toISOString(),
+          is_blocked: false,
+          created_at: now.toISOString(),
+          updated_at: now.toISOString()
+        }).select("*").maybeSingle();
+        if (!legacyInsert.error && legacyInsert.data) {
+          return res.status(201).json({ ok: true, subscription: legacyInsert.data, created: true });
+        }
+        return res.status(500).json({ error: legacyInsert.error?.message || "Unable to create trial subscription." });
+      }
+      return res.status(500).json({ error: insertRes.error?.message || "Unable to create trial subscription." });
+    } catch (err) {
+      return res.status(500).json({
+        error: err instanceof Error ? err.message : "Unable to ensure subscription."
+      });
+    }
+  });
+  app.get("/api/admin/subscriptions", async (req, res) => {
+    const user = await authenticateReq(req);
+    if (!user) {
+      return res.status(401).json({ error: "Authentication required." });
+    }
+    if (!await enforceRateLimit(req, res, RATE_LIMIT_RULES.ADMIN_API, `${user.id}:${getClientIp(req)}`, user.id)) {
+      return;
+    }
+    const isSuperAdmin = await verifySuperAdmin(user);
     if (!isSuperAdmin) {
+      void securityMonitor.log({
+        eventType: "unauthorized_admin_access",
+        severity: "critical",
+        userId: user.id,
+        ip: getClientIp(req),
+        route: "/api/admin/subscriptions"
+      });
       return res.status(403).json({ error: "Forbidden: explicit super_admin role required." });
     }
-    const client = adminSupabase ?? createUserScopedSupabase(user.jwt);
+    const client = effectiveAdminSupabase ?? createUserScopedSupabase(user.jwt);
     if (!client) {
       return res.status(503).json({ error: "Supabase client unavailable on server." });
     }
@@ -6651,11 +8599,11 @@ function createPosExpressApp(options) {
     const storeNameByUserId = /* @__PURE__ */ new Map();
     const empStatsByUserId = /* @__PURE__ */ new Map();
     const authUsersList = [];
-    if (adminSupabase) {
+    if (effectiveAdminSupabase) {
       const [usersRes, settingsRes, empPrimary] = await Promise.all([
-        adminSupabase.auth.admin.listUsers({ page: 1, perPage: 1e3 }),
-        adminSupabase.from("store_settings").select("user_id, store_name"),
-        adminSupabase.from("employees").select("id, user_id, role, is_active, pin_hash, pin_code")
+        effectiveAdminSupabase.auth.admin.listUsers({ page: 1, perPage: 1e3 }),
+        effectiveAdminSupabase.from("store_settings").select("user_id, store_name"),
+        effectiveAdminSupabase.from("employees").select("id, user_id, role, is_active, pin_hash, pin_code")
       ]);
       if (!usersRes.error && Array.isArray(usersRes.data?.users)) {
         for (const u of usersRes.data.users) {
@@ -6681,7 +8629,7 @@ function createPosExpressApp(options) {
       if (!empPrimary.error && Array.isArray(empPrimary.data)) {
         empRows = empPrimary.data;
       } else if (isMissingColumnError(empPrimary.error)) {
-        const empLegacy = await adminSupabase.from("employees").select("id, user_id, role, is_active, pin_code");
+        const empLegacy = await effectiveAdminSupabase.from("employees").select("id, user_id, role, is_active, pin_code");
         if (!empLegacy.error && Array.isArray(empLegacy.data)) {
           empRows = empLegacy.data;
         }
@@ -6738,6 +8686,8 @@ function createPosExpressApp(options) {
         max_branches: row?.max_branches ?? 3,
         max_employees: row?.max_employees ?? 15,
         payment_history: Array.isArray(row?.payment_history) ? row.payment_history : [],
+        feature_flags: parseStoredFeatureFlags(row?.feature_flags),
+        ai_daily_limit: row?.ai_daily_limit === null || row?.ai_daily_limit === void 0 ? null : Number.isFinite(Number(row.ai_daily_limit)) ? Number(row.ai_daily_limit) : null,
         employee_count: empStats.employeeCount,
         active_employee_count: empStats.activeEmployeeCount,
         admin_configured: empStats.adminConfigured,
@@ -6760,15 +8710,25 @@ function createPosExpressApp(options) {
     return res.json({ subscriptions: merged, auditLogs: combinedLogs });
   });
   app.get("/api/admin/audit-logs", async (req, res) => {
-    const user = await authenticateSupabaseRequest(req);
+    const user = await authenticateReq(req);
     if (!user) {
       return res.status(401).json({ error: "Authentication required." });
     }
-    const isSuperAdmin = await verifyIsExplicitSuperAdmin(user);
+    if (!await enforceRateLimit(req, res, RATE_LIMIT_RULES.ADMIN_API, `${user.id}:${getClientIp(req)}`, user.id)) {
+      return;
+    }
+    const isSuperAdmin = await verifySuperAdmin(user);
     if (!isSuperAdmin) {
+      void securityMonitor.log({
+        eventType: "unauthorized_admin_access",
+        severity: "critical",
+        userId: user.id,
+        ip: getClientIp(req),
+        route: "/api/admin/audit-logs"
+      });
       return res.status(403).json({ error: "Forbidden: explicit super_admin role required." });
     }
-    const client = adminSupabase ?? createUserScopedSupabase(user.jwt);
+    const client = effectiveAdminSupabase ?? createUserScopedSupabase(user.jwt);
     let dbAuditRows = [];
     if (client) {
       const auditRes = await client.from("saas_audit_logs").select("*").order("created_at", { ascending: false }).limit(100);
@@ -6784,12 +8744,23 @@ function createPosExpressApp(options) {
     return res.json({ auditLogs: combinedLogs });
   });
   app.post("/api/admin/subscriptions/:userId", async (req, res) => {
-    const user = await authenticateSupabaseRequest(req);
+    const user = await authenticateReq(req);
     if (!user) {
       return res.status(401).json({ error: "Authentication required." });
     }
-    const isSuperAdmin = await verifyIsExplicitSuperAdmin(user);
+    if (!await enforceRateLimit(req, res, RATE_LIMIT_RULES.ADMIN_API, `${user.id}:${getClientIp(req)}`, user.id)) {
+      return;
+    }
+    const isSuperAdmin = await verifySuperAdmin(user);
     if (!isSuperAdmin) {
+      void securityMonitor.log({
+        eventType: "unauthorized_admin_access",
+        severity: "critical",
+        userId: user.id,
+        ip: getClientIp(req),
+        route: "/api/admin/subscriptions/:userId",
+        metadata: { targetUserId: String(req.params.userId || "").slice(0, 64) }
+      });
       return res.status(403).json({ error: "Forbidden: explicit super_admin role required." });
     }
     const targetUserId = String(req.params.userId || "").trim();
@@ -6805,8 +8776,28 @@ function createPosExpressApp(options) {
       maxBranches,
       maxEmployees,
       paymentHistory,
+      featureFlags,
+      aiDailyLimit,
       actionLabel
     } = req.body;
+    let validatedFeaturePatch;
+    if (featureFlags !== void 0) {
+      const checkedFlags = sanitizeFeatureFlagsPatch(featureFlags);
+      if (!checkedFlags.ok) {
+        return res.status(400).json({ error: checkedFlags.error });
+      }
+      validatedFeaturePatch = checkedFlags.patch;
+    }
+    let hasAiDailyLimitUpdate = false;
+    let normalizedAiDailyLimit = null;
+    if (aiDailyLimit !== void 0) {
+      const checkedLimit = normalizeAiDailyLimit(aiDailyLimit);
+      if (!checkedLimit.ok) {
+        return res.status(400).json({ error: checkedLimit.error });
+      }
+      hasAiDailyLimitUpdate = true;
+      normalizedAiDailyLimit = checkedLimit.value;
+    }
     const normalizedStatus = status && ["active", "suspended", "blocked"].includes(status) ? status : typeof isBlocked === "boolean" ? isBlocked ? "blocked" : "active" : void 0;
     const effectiveBlocked = normalizedStatus !== void 0 ? normalizedStatus !== "active" : typeof isBlocked === "boolean" ? isBlocked : void 0;
     if (targetUserId === user.id && effectiveBlocked === true) {
@@ -6814,7 +8805,7 @@ function createPosExpressApp(options) {
         error: "Cannot suspend or block the active platform Super Admin account."
       });
     }
-    const client = adminSupabase ?? createUserScopedSupabase(user.jwt);
+    const client = effectiveAdminSupabase ?? createUserScopedSupabase(user.jwt);
     if (!client) {
       return res.status(503).json({ error: "Supabase client unavailable on server." });
     }
@@ -6822,10 +8813,12 @@ function createPosExpressApp(options) {
     const existingRow = existingSubRes.data ?? null;
     const prevOverlay = unmigratedStatusOverlay.get(targetUserId);
     const previousStatus = typeof existingRow?.status === "string" ? existingRow.status : existingRow?.is_blocked ? prevOverlay?.status || "blocked" : "active";
+    const previousFeatureFlags = parseStoredFeatureFlags(existingRow?.feature_flags);
+    const previousAiDailyLimit = existingRow?.ai_daily_limit === null || existingRow?.ai_daily_limit === void 0 ? null : Number.isFinite(Number(existingRow.ai_daily_limit)) ? Number(existingRow.ai_daily_limit) : null;
     let targetEmail = String(existingRow?.email || "");
     let targetShopName = String(existingRow?.shop_name || "");
-    if ((!targetEmail || !targetShopName) && adminSupabase) {
-      const authLookup = await adminSupabase.auth.admin.getUserById(targetUserId);
+    if ((!targetEmail || !targetShopName) && effectiveAdminSupabase) {
+      const authLookup = await effectiveAdminSupabase.auth.admin.getUserById(targetUserId);
       if (!authLookup.error && authLookup.data?.user) {
         targetEmail = targetEmail || (authLookup.data.user.email || "").toLowerCase();
         targetShopName = targetShopName || String(authLookup.data.user.user_metadata?.shop_name || "");
@@ -6868,6 +8861,15 @@ function createPosExpressApp(options) {
     if (Array.isArray(paymentHistory)) {
       payload.payment_history = paymentHistory;
     }
+    let nextFeatureFlags = previousFeatureFlags;
+    if (validatedFeaturePatch !== void 0) {
+      nextFeatureFlags = { ...previousFeatureFlags, ...validatedFeaturePatch };
+      payload.feature_flags = nextFeatureFlags;
+    }
+    const nextAiDailyLimit = hasAiDailyLimitUpdate ? normalizedAiDailyLimit : previousAiDailyLimit;
+    if (hasAiDailyLimitUpdate) {
+      payload.ai_daily_limit = normalizedAiDailyLimit;
+    }
     const writeSubscriptionCompat = async (fields) => {
       const optionalCols = [
         "status",
@@ -6875,7 +8877,9 @@ function createPosExpressApp(options) {
         "suspended_reason",
         "max_branches",
         "max_employees",
-        "payment_history"
+        "payment_history",
+        "feature_flags",
+        "ai_daily_limit"
       ];
       let candidate = { ...fields };
       for (let attempt = 0; attempt <= optionalCols.length; attempt++) {
@@ -6919,7 +8923,9 @@ function createPosExpressApp(options) {
       return res.status(500).json({ error: writeRes.error.message });
     }
     const nextStatusLabel = normalizedStatus ?? (effectiveBlocked === true ? "blocked" : effectiveBlocked === false ? "active" : previousStatus);
-    const derivedAction = actionLabel || (normalizedStatus === "suspended" ? "shop_suspended" : normalizedStatus === "blocked" ? "shop_blocked" : normalizedStatus === "active" && previousStatus !== "active" ? "shop_activated" : "subscription_updated");
+    const flagDiffs = validatedFeaturePatch !== void 0 ? formatFeatureFlagsDiff(previousFeatureFlags, nextFeatureFlags) : [];
+    const aiLimitDiff = hasAiDailyLimitUpdate ? formatAiDailyLimitDiff(previousAiDailyLimit, nextAiDailyLimit) : null;
+    const derivedAction = actionLabel || (normalizedStatus === "suspended" ? "shop_suspended" : normalizedStatus === "blocked" ? "shop_blocked" : normalizedStatus === "active" && previousStatus !== "active" ? "shop_activated" : flagDiffs.length > 0 || aiLimitDiff ? "feature_entitlements_updated" : "subscription_updated");
     const auditEntry = await recordSaasAuditLog(client, {
       actor_user_id: user.id,
       actor_email: user.email,
@@ -6932,10 +8938,17 @@ function createPosExpressApp(options) {
       details: [
         planName ? `Plan: ${planName}` : null,
         expiresAt ? `Expires: ${expiresAt.slice(0, 10)}` : null,
-        suspendedReason ? `Reason: ${suspendedReason}` : null
+        suspendedReason ? `Reason: ${suspendedReason}` : null,
+        flagDiffs.length > 0 ? `Features: ${flagDiffs.join(", ")}` : null,
+        aiLimitDiff
       ].filter(Boolean).join(" \u2022 ") || `Updated status to ${nextStatusLabel}`
     });
-    return res.json({ ok: true, auditLog: auditEntry });
+    return res.json({
+      ok: true,
+      auditLog: auditEntry,
+      featureFlags: nextFeatureFlags,
+      aiDailyLimit: nextAiDailyLimit
+    });
   });
   app.get("/api/staff/bootstrap-status", async (req, res) => {
     const user = await authenticateSupabaseRequest(req);
@@ -6943,7 +8956,7 @@ function createPosExpressApp(options) {
       return res.status(401).json({ ok: false, error: "Authentication required." });
     }
     const userClient = createUserScopedSupabase(user.jwt);
-    if (!userClient && !adminSupabase) {
+    if (!userClient && !effectiveAdminSupabase) {
       return res.status(503).json({ ok: false, error: "Supabase client unavailable." });
     }
     const userLookup = userClient ? await selectEmployeesWithSchemaFallback(userClient, user.id) : null;
@@ -6952,8 +8965,8 @@ function createPosExpressApp(options) {
     let source = "user_rls";
     const rlsReadable = Boolean(userLookup && !userLookup.error);
     const rlsError = userLookup?.error?.message ?? null;
-    if ((!userLookup || userLookup.error) && adminSupabase) {
-      const adminLookup = await selectEmployeesWithSchemaFallback(adminSupabase, user.id);
+    if ((!userLookup || userLookup.error) && effectiveAdminSupabase) {
+      const adminLookup = await selectEmployeesWithSchemaFallback(effectiveAdminSupabase, user.id);
       if (adminLookup.error) {
         return res.status(500).json({ ok: false, error: adminLookup.error.message });
       }
@@ -7013,7 +9026,7 @@ function createPosExpressApp(options) {
       return res.status(400).json({ ok: false, error: "Send raw 4-digit PIN only over TLS; never pass precomputed hash." });
     }
     const userClient = createUserScopedSupabase(user.jwt);
-    const dbClient = adminSupabase ?? userClient;
+    const dbClient = effectiveAdminSupabase ?? userClient;
     if (!userClient || !dbClient) {
       return res.status(503).json({ ok: false, error: "Supabase client unavailable." });
     }
@@ -7051,13 +9064,38 @@ function createPosExpressApp(options) {
         p_employee_id: targetEmployeeId
       });
       const verified = verifyData || {};
-      const signedToken = signStaffToken({
-        uid: user.id,
-        empId: targetEmployeeId,
-        role: "admin",
-        exp: Date.now() + 12 * 60 * 60 * 1e3
-      });
+      const jti = import_node_crypto5.default.randomBytes(16).toString("hex");
+      let signedToken;
+      try {
+        signedToken = signStaffToken({
+          uid: user.id,
+          shop: user.id,
+          empId: targetEmployeeId,
+          role: "admin",
+          exp: Date.now() + resolveStaffSessionTtlMs(),
+          jti
+        });
+      } catch (err) {
+        if (err instanceof MissingSecuritySecretError) {
+          return res.status(503).json({
+            ok: false,
+            code: err.code,
+            error: "Staff session signing secret is not configured on the server."
+          });
+        }
+        throw err;
+      }
       if (!verifyRpcErr && verified.ok && verified.token && verified.expiresAt) {
+        if (effectiveAdminSupabase) {
+          try {
+            await effectiveAdminSupabase.from("staff_sessions").update({
+              jti,
+              ip_hash: hashIdentifier(getClientIp(req)),
+              user_agent_hash: hashIdentifier(req.header("user-agent") || "")
+            }).eq("token", verified.token).eq("user_id", user.id);
+          } catch {
+          }
+        }
         return res.json({
           ok: true,
           employee: {
@@ -7079,7 +9117,7 @@ function createPosExpressApp(options) {
         });
       }
     }
-    const canFallback = !setRpcErr || isRpcMissingError(setRpcErr.message) || setRpcErr.code === "42501" && Boolean(adminSupabase);
+    const canFallback = !setRpcErr || isRpcMissingError(setRpcErr.message) || setRpcErr.code === "42501" && Boolean(effectiveAdminSupabase);
     if (!canFallback) {
       const status = setRpcErr?.code === "42501" ? 403 : 400;
       return res.status(status).json({ ok: false, error: setRpcErr?.message || "Unable to create initial Admin." });
@@ -7126,7 +9164,19 @@ function createPosExpressApp(options) {
         error: upsertErr.message
       });
     }
-    const issued = await issueFallbackStaffToken(user.id, targetEmployeeId, "admin");
+    let issued;
+    try {
+      issued = await issueFallbackStaffToken(user.id, targetEmployeeId, "admin", req);
+    } catch (err) {
+      if (err instanceof MissingSecuritySecretError) {
+        return res.status(503).json({
+          ok: false,
+          code: err.code,
+          error: "Staff session signing secret is not configured on the server."
+        });
+      }
+      throw err;
+    }
     return res.json({
       ok: true,
       employee: {
@@ -7148,18 +9198,47 @@ function createPosExpressApp(options) {
     });
   });
   app.post("/api/staff/verify-pin", async (req, res) => {
-    const user = await authenticateSupabaseRequest(req);
+    const ip = getClientIp(req);
+    const user = await authenticateReq(req);
     if (!user) {
       return res.status(401).json({ ok: false, error: "Authentication required." });
     }
-    const opAccess = await checkTenantOperationalAccess(user);
+    if (!await enforceRateLimit(req, res, RATE_LIMIT_RULES.STAFF_PIN, `${user.id}:${ip}`, user.id)) {
+      return;
+    }
+    const pinLockConfig = resolveStaffPinLockoutConfig();
+    const { pin, employeeId } = req.body;
+    const pinLockKeyScoped = `staff:${user.id}|${String(employeeId || "any")}`;
+    const pinLockKeyIp = `staff_ip:${user.id}|${String(employeeId || "any")}|${ip}`;
+    const [scopedPinLock, ipPinLock] = await Promise.all([
+      staffPinLockout.getStatus(pinLockKeyScoped, pinLockConfig),
+      staffPinLockout.getStatus(pinLockKeyIp, pinLockConfig)
+    ]);
+    const pinLockStatus = scopedPinLock.locked ? scopedPinLock : ipPinLock;
+    if (pinLockStatus.locked) {
+      res.setHeader("Retry-After", String(Math.max(1, pinLockStatus.retryAfterSeconds)));
+      void securityMonitor.log({
+        eventType: "staff_pin_lockout",
+        severity: "warning",
+        userId: user.id,
+        ip,
+        route: "/api/staff/verify-pin",
+        metadata: { retryAfterSeconds: pinLockStatus.retryAfterSeconds }
+      });
+      return res.status(429).json({
+        ok: false,
+        code: "STAFF_PIN_LOCKED",
+        retryAfterSeconds: pinLockStatus.retryAfterSeconds,
+        error: `Too many incorrect staff PIN attempts. Wait ${pinLockStatus.retryAfterSeconds}s and try again.`
+      });
+    }
+    const opAccess = await checkOpAccess(user);
     if (!opAccess.allowed) {
       return res.status(403).json({
         ok: false,
         error: opAccess.status === "suspended" ? "This store subscription is currently suspended. POS access is paused while all shop records remain preserved." : "This store account is blocked. Contact platform support while your shop records remain preserved."
       });
     }
-    const { pin, employeeId } = req.body;
     const cleanPin = String(pin || "").trim();
     if (!isValidPinFormat(cleanPin)) {
       return res.status(400).json({ ok: false, error: "PIN must be exactly 4 numeric digits." });
@@ -7174,6 +9253,41 @@ function createPosExpressApp(options) {
     });
     const result = data || {};
     if (!error && result.ok && result.token && result.employeeId && result.role) {
+      const jti = import_node_crypto5.default.randomBytes(16).toString("hex");
+      let signedToken;
+      try {
+        signedToken = signStaffToken({
+          uid: user.id,
+          shop: user.id,
+          empId: result.employeeId,
+          role: result.role,
+          exp: Date.now() + resolveStaffSessionTtlMs(),
+          jti
+        });
+      } catch (err) {
+        if (err instanceof MissingSecuritySecretError) {
+          return res.status(503).json({
+            ok: false,
+            code: err.code,
+            error: "Staff session signing secret is not configured on the server."
+          });
+        }
+        throw err;
+      }
+      if (effectiveAdminSupabase) {
+        try {
+          await effectiveAdminSupabase.from("staff_sessions").update({
+            jti,
+            ip_hash: hashIdentifier(ip),
+            user_agent_hash: hashIdentifier(req.header("user-agent") || "")
+          }).eq("token", result.token).eq("user_id", user.id);
+        } catch {
+        }
+      }
+      await Promise.all([
+        staffPinLockout.clear(pinLockKeyScoped),
+        staffPinLockout.clear(pinLockKeyIp)
+      ]);
       return res.json({
         ok: true,
         token: result.token,
@@ -7181,15 +9295,10 @@ function createPosExpressApp(options) {
         name: result.name,
         role: result.role,
         expiresAt: result.expiresAt,
-        signedToken: signStaffToken({
-          uid: user.id,
-          empId: result.employeeId,
-          role: result.role,
-          exp: Date.now() + 12 * 60 * 60 * 1e3
-        })
+        signedToken
       });
     }
-    const dbClient = adminSupabase ?? userClient;
+    const dbClient = effectiveAdminSupabase ?? userClient;
     const empLookup = await selectEmployeesWithSchemaFallback(dbClient, user.id, {
       employeeId: employeeId || void 0,
       activeOnly: true
@@ -7203,7 +9312,23 @@ function createPosExpressApp(options) {
         const empId = String(row.id);
         const empRole = row.role;
         const empName = String(row.name || "");
-        const issued = await issueFallbackStaffToken(user.id, empId, empRole);
+        let issued;
+        try {
+          issued = await issueFallbackStaffToken(user.id, empId, empRole, req);
+        } catch (err) {
+          if (err instanceof MissingSecuritySecretError) {
+            return res.status(503).json({
+              ok: false,
+              code: err.code,
+              error: "Staff session signing secret is not configured on the server."
+            });
+          }
+          throw err;
+        }
+        await Promise.all([
+          staffPinLockout.clear(pinLockKeyScoped),
+          staffPinLockout.clear(pinLockKeyIp)
+        ]);
         return res.json({
           ok: true,
           token: issued.token,
@@ -7218,10 +9343,122 @@ function createPosExpressApp(options) {
     if (error && !isRpcMissingError(error.message)) {
       return res.status(400).json({ ok: false, error: error.message });
     }
+    const [nextScopedPinLock, nextIpPinLock] = await Promise.all([
+      staffPinLockout.recordFailure(pinLockKeyScoped, pinLockConfig),
+      staffPinLockout.recordFailure(pinLockKeyIp, pinLockConfig)
+    ]);
+    const nextPinLock = nextScopedPinLock.locked ? nextScopedPinLock : nextIpPinLock;
+    void securityMonitor.log({
+      eventType: nextPinLock.locked ? "staff_pin_lockout" : "staff_pin_failed",
+      severity: "warning",
+      userId: user.id,
+      ip,
+      route: "/api/staff/verify-pin",
+      metadata: {
+        employeeId: employeeId ? String(employeeId).slice(0, 64) : "any",
+        attempts: nextPinLock.attempts,
+        locked: nextPinLock.locked
+      }
+    });
+    if (nextPinLock.locked) {
+      res.setHeader("Retry-After", String(Math.max(1, nextPinLock.retryAfterSeconds)));
+      return res.status(429).json({
+        ok: false,
+        code: "STAFF_PIN_LOCKED",
+        retryAfterSeconds: nextPinLock.retryAfterSeconds,
+        error: `Too many incorrect staff PIN attempts. Wait ${nextPinLock.retryAfterSeconds}s and try again.`
+      });
+    }
     return res.status(401).json({
       ok: false,
       error: result.error || "Invalid or inactive staff PIN."
     });
+  });
+  app.post("/api/staff/logout", async (req, res) => {
+    const user = await authenticateReq(req);
+    const token = (req.header("x-staff-session") || "").trim();
+    if (!user) {
+      res.setHeader("Set-Cookie", clearSecureStaffCookie(req.secure || req.header("x-forwarded-proto") === "https"));
+      return res.status(401).json({ ok: false, error: "Authentication required." });
+    }
+    if (token) {
+      const decoded = decodeStaffTokenUnverifiedForRevocation(token);
+      if (decoded && decoded.uid === user.id) {
+        sessionRevocations.revokeToken(token, decoded.jti, decoded.exp);
+      } else {
+        sessionRevocations.revokeToken(token, void 0, Date.now() + resolveStaffSessionTtlMs());
+      }
+      if (effectiveAdminSupabase) {
+        const revokedAtIso = (/* @__PURE__ */ new Date()).toISOString();
+        try {
+          await effectiveAdminSupabase.from("staff_sessions").update({ revoked_at: revokedAtIso, revoked_reason: "logout" }).eq("token", token).eq("user_id", user.id);
+        } catch {
+        }
+        if (decoded && decoded.uid === user.id && decoded.jti) {
+          try {
+            await effectiveAdminSupabase.from("staff_sessions").update({ revoked_at: revokedAtIso, revoked_reason: "logout" }).eq("jti", decoded.jti).eq("user_id", user.id);
+          } catch {
+          }
+        }
+      }
+      void securityMonitor.log({
+        eventType: "session_revoked",
+        severity: "info",
+        userId: user.id,
+        ip: getClientIp(req),
+        route: "/api/staff/logout",
+        metadata: { scope: "single_session" }
+      });
+    }
+    res.setHeader("Set-Cookie", clearSecureStaffCookie(req.secure || req.header("x-forwarded-proto") === "https"));
+    return res.json({ ok: true });
+  });
+  app.post("/api/staff/sessions/revoke-all", async (req, res) => {
+    const user = await authenticateReq(req);
+    if (!user) {
+      return res.status(401).json({ ok: false, error: "Authentication required." });
+    }
+    if (!await enforceRateLimit(req, res, RATE_LIMIT_RULES.SECURITY_API, `${user.id}:${getClientIp(req)}`, user.id)) {
+      return;
+    }
+    const staff = await resolveStaffSafe(req, res, user);
+    if (!staff) return;
+    if (staff.role !== "admin") {
+      void securityMonitor.log({
+        eventType: "unauthorized_admin_access",
+        severity: "critical",
+        userId: user.id,
+        ip: getClientIp(req),
+        route: "/api/staff/sessions/revoke-all",
+        metadata: { role: staff.role || "none" }
+      });
+      return res.status(403).json({ ok: false, error: "Only an Admin can revoke staff sessions." });
+    }
+    const employeeId = typeof req.body?.employeeId === "string" && req.body.employeeId.trim() ? req.body.employeeId.trim() : null;
+    if (employeeId) {
+      sessionRevocations.revokeAllForEmployee(user.id, employeeId);
+    } else {
+      sessionRevocations.revokeAllForUser(user.id);
+    }
+    if (effectiveAdminSupabase) {
+      try {
+        let query = effectiveAdminSupabase.from("staff_sessions").update({ revoked_at: (/* @__PURE__ */ new Date()).toISOString(), revoked_reason: "admin_revoke_all" }).eq("user_id", user.id);
+        if (employeeId) {
+          query = query.eq("employee_id", employeeId);
+        }
+        await query;
+      } catch {
+      }
+    }
+    void securityMonitor.log({
+      eventType: "session_revoked",
+      severity: "info",
+      userId: user.id,
+      ip: getClientIp(req),
+      route: "/api/staff/sessions/revoke-all",
+      metadata: { scope: employeeId ? "employee" : "all_shop_sessions" }
+    });
+    return res.json({ ok: true, scope: employeeId ? "employee" : "all_shop_sessions" });
   });
   app.post("/api/staff/owner-session", async (req, res) => {
     const user = await authenticateReq(req);
@@ -7247,7 +9484,7 @@ function createPosExpressApp(options) {
       return res.json({ ok: true, session: issuedOverride });
     }
     const userClient = createUserScopedSupabase(user.jwt);
-    const dbClient = adminSupabase ?? userClient;
+    const dbClient = effectiveAdminSupabase ?? userClient;
     if (!dbClient) {
       const expiresAt = new Date(Date.now() + 12 * 60 * 60 * 1e3).toISOString();
       const signedToken = signStaffToken({
@@ -7280,7 +9517,7 @@ function createPosExpressApp(options) {
       return res.json({ ok: true, session: null });
     }
     const empId = String(activeAdminRow.id);
-    const issued = await issueFallbackStaffToken(user.id, empId, "admin");
+    const issued = await issueFallbackStaffToken(user.id, empId, "admin", req, effectiveAdminSupabase);
     return res.json({
       ok: true,
       session: {
@@ -7332,16 +9569,17 @@ function createPosExpressApp(options) {
     if (!error) {
       return res.json(data || { ok: true });
     }
-    const allowUnlockedOwnerFallback = error.code === "42501" && !staffToken && !await isStaffPinLockEnabledForUser(user) && Boolean(adminSupabase);
+    const allowUnlockedOwnerFallback = error.code === "42501" && !staffToken && !await checkStaffPinLockEnabled(user) && Boolean(effectiveAdminSupabase);
     if (!isRpcMissingError(error.message) && !allowUnlockedOwnerFallback) {
       const status = error.code === "42501" ? 403 : error.code === "23505" ? 409 : 400;
       return res.status(status).json({ error: error.message });
     }
-    const staff = await resolveVerifiedStaffRole(req, user);
+    const staff = await resolveStaffSafe(req, res, user);
+    if (!staff) return;
     if (staff.role !== "admin") {
       return res.status(403).json({ error: "Only an authenticated Admin can manage staff accounts." });
     }
-    const dbClient = adminSupabase ?? userClient;
+    const dbClient = effectiveAdminSupabase ?? userClient;
     const empLookup = await selectEmployeesWithSchemaFallback(dbClient, user.id);
     if (empLookup.error) {
       return res.status(500).json({ error: empLookup.error.message });
@@ -7426,16 +9664,17 @@ function createPosExpressApp(options) {
     if (!error) {
       return res.json(data || { ok: true });
     }
-    const allowUnlockedOwnerDeleteFallback = error.code === "42501" && !staffToken && !await isStaffPinLockEnabledForUser(user) && Boolean(adminSupabase);
+    const allowUnlockedOwnerDeleteFallback = error.code === "42501" && !staffToken && !await checkStaffPinLockEnabled(user) && Boolean(effectiveAdminSupabase);
     if (!isRpcMissingError(error.message) && !allowUnlockedOwnerDeleteFallback) {
       const status = error.code === "42501" ? 403 : 400;
       return res.status(status).json({ error: error.message });
     }
-    const staff = await resolveVerifiedStaffRole(req, user);
+    const staff = await resolveStaffSafe(req, res, user);
+    if (!staff) return;
     if (staff.role !== "admin") {
       return res.status(403).json({ error: "Only an authenticated Admin can remove staff accounts." });
     }
-    const dbClient = adminSupabase ?? userClient;
+    const dbClient = effectiveAdminSupabase ?? userClient;
     const { error: delErr } = await dbClient.from("employees").delete().eq("id", targetId).eq("user_id", user.id);
     if (delErr) {
       return res.status(400).json({ error: delErr.message });
@@ -7454,18 +9693,22 @@ function createPosExpressApp(options) {
         error: opAccess.status === "suspended" ? "Store access is currently suspended. POS billing is disabled while all shop records remain preserved." : "Store account is blocked."
       });
     }
-    const { action, customPermissions } = req.body;
+    const { action } = req.body;
     if (!action) {
       return res.status(400).json({ allowed: false, error: "Action parameter is required." });
     }
-    const staff = await resolveStaff(req, user);
+    const staff = await resolveStaffSafe(req, res, user);
+    if (!staff) return;
     if (!staff.role) {
       return res.status(401).json({
         allowed: false,
         error: "Verified staff PIN session is required."
       });
     }
-    if (!hasRolePermission(staff.role, action, customPermissions)) {
+    const dbCustomPermissions = sanitizeCustomPermissions(
+      "customPermissions" in staff ? staff.customPermissions : []
+    );
+    if (!hasRolePermission(staff.role, action, dbCustomPermissions)) {
       return res.status(403).json({
         allowed: false,
         role: staff.role,
@@ -7479,15 +9722,40 @@ function createPosExpressApp(options) {
     if (!user) {
       return res.status(401).json({ delivered: false, configured: false, error: "Authentication required." });
     }
+    if (!await enforceRateLimit(req, res, RATE_LIMIT_RULES.WHATSAPP_SEND, `${user.id}:${getClientIp(req)}`, user.id)) {
+      return;
+    }
     const opAccess = await checkOpAccess(user);
     if (!opAccess.allowed) {
       return res.status(403).json({
         delivered: false,
         configured: false,
-        error: "Store access is suspended or blocked."
+        code: opAccess.expired ? "SUBSCRIPTION_EXPIRED" : "STORE_ACCESS_RESTRICTED",
+        error: opAccess.expired ? opAccess.reason || "Subscription expired." : "Store access is suspended or blocked."
       });
     }
-    const staff = await resolveStaff(req, user);
+    try {
+      const entitlements = await getTenantEntitlements(user);
+      if (!isFeatureEnabled(entitlements.featureFlags, "whatsapp")) {
+        return res.status(403).json({
+          delivered: false,
+          configured: false,
+          code: "FEATURE_DISABLED",
+          feature: "whatsapp",
+          error: "WhatsApp messaging is disabled for this shop."
+        });
+      }
+    } catch {
+      return res.status(503).json({
+        delivered: false,
+        configured: false,
+        code: "ENTITLEMENTS_UNAVAILABLE",
+        retryable: true,
+        error: "Unable to verify WhatsApp feature access. Please retry."
+      });
+    }
+    const staff = await resolveStaffSafe(req, res, user);
+    if (!staff) return;
     if (!staff.role) {
       return res.status(401).json({
         delivered: false,
@@ -7569,10 +9837,12 @@ function createPosExpressApp(options) {
     if (!opAccess.allowed) {
       return res.status(403).json({
         available: false,
-        error: opAccess.status === "suspended" ? "Store access is suspended. AI Assistant is unavailable while records remain preserved." : "Store account is blocked."
+        code: opAccess.expired ? "SUBSCRIPTION_EXPIRED" : "STORE_ACCESS_RESTRICTED",
+        error: opAccess.expired ? opAccess.reason || "Subscription expired." : opAccess.status === "suspended" ? "Store access is suspended. AI Assistant is unavailable while records remain preserved." : "Store account is blocked."
       });
     }
-    const staff = await resolveStaff(req, user);
+    const staff = await resolveStaffSafe(req, res, user);
+    if (!staff) return;
     if (!staff.role) {
       return res.status(401).json({
         available: false,
@@ -7586,21 +9856,67 @@ function createPosExpressApp(options) {
       });
     }
     const aiConfig = resolveAiAssistantConfig(options?.aiEnv);
-    return res.json(buildAiAssistantStatusPayload(user.id, aiConfig, aiUsageTracker));
+    let entitlements;
+    try {
+      entitlements = await getTenantEntitlements(user);
+    } catch {
+      return res.status(503).json({
+        available: false,
+        code: "ENTITLEMENTS_UNAVAILABLE",
+        retryable: true,
+        error: "Unable to verify AI Assistant entitlement for this shop. Please retry."
+      });
+    }
+    const featureEnabled = isFeatureEnabled(entitlements.featureFlags, "ai_assistant");
+    const effectiveDailyLimit = resolveEffectiveAiDailyLimit(
+      entitlements.aiDailyLimit,
+      aiConfig.dailyLimitPerTenant
+    );
+    if (!featureEnabled || effectiveDailyLimit === 0) {
+      return res.json(
+        buildAiAssistantStatusPayloadFromUsage(
+          aiConfig,
+          { dailyLimit: effectiveDailyLimit, usedToday: 0, remainingToday: 0 },
+          { featureEnabled }
+        )
+      );
+    }
+    try {
+      const usage = await aiQuotaStore.getUsage({
+        tenantUserId: user.id,
+        dailyLimit: effectiveDailyLimit,
+        nowMs: nowFn()
+      });
+      return res.json(
+        buildAiAssistantStatusPayloadFromUsage(aiConfig, usage, { featureEnabled })
+      );
+    } catch (err) {
+      return res.status(503).json({
+        available: false,
+        code: err instanceof AiQuotaUnavailableError ? err.code : "AI_QUOTA_UNAVAILABLE",
+        retryable: true,
+        error: err instanceof AiQuotaUnavailableError ? err.message : "AI quota service is temporarily unavailable. Please retry."
+      });
+    }
   });
   app.post("/api/ai/assist", async (req, res) => {
     const user = await authenticateReq(req);
     if (!user) {
       return res.status(401).json({ ok: false, error: "Authentication required." });
     }
+    if (!await enforceRateLimit(req, res, RATE_LIMIT_RULES.AI_ASSIST, `${user.id}:${getClientIp(req)}`, user.id)) {
+      return;
+    }
     const opAccess = await checkOpAccess(user);
     if (!opAccess.allowed) {
       return res.status(403).json({
         ok: false,
-        error: opAccess.status === "suspended" ? "Store access is suspended. AI Assistant is unavailable while records remain preserved." : "Store account is blocked."
+        code: opAccess.expired ? "SUBSCRIPTION_EXPIRED" : "STORE_ACCESS_RESTRICTED",
+        error: opAccess.expired ? opAccess.reason || "Subscription expired." : opAccess.status === "suspended" ? "Store access is suspended. AI Assistant is unavailable while records remain preserved." : "Store account is blocked."
       });
     }
-    const staff = await resolveStaff(req, user);
+    const staff = await resolveStaffSafe(req, res, user);
+    if (!staff) return;
     if (!staff.role) {
       return res.status(401).json({
         ok: false,
@@ -7615,7 +9931,10 @@ function createPosExpressApp(options) {
         error: validated.error
       });
     }
-    if (!hasRolePermission(staff.role, "ai.assist", validated.value.customPermissions)) {
+    const aiDbCustomPermissions = sanitizeCustomPermissions(
+      "customPermissions" in staff ? staff.customPermissions : []
+    );
+    if (!hasRolePermission(staff.role, "ai.assist", aiDbCustomPermissions)) {
       return res.status(403).json({
         ok: false,
         role: staff.role,
@@ -7640,27 +9959,37 @@ function createPosExpressApp(options) {
         error: "AI Assistant is not configured on the server yet (OPENROUTER_API_KEY missing). All POS features remain fully operational."
       });
     }
-    const quota = aiUsageTracker.tryConsume(user.id, aiConfig);
-    if (!quota.allowed) {
-      res.setHeader("Retry-After", String(quota.retryAfterSeconds));
-      return res.status(429).json({
+    let entitlements;
+    try {
+      entitlements = await getTenantEntitlements(user);
+    } catch {
+      return res.status(503).json({
         ok: false,
-        configured: true,
-        enabled: true,
-        code: quota.code,
-        error: quota.error,
-        usage: {
-          dailyLimit: aiConfig.dailyLimitPerTenant,
-          usedToday: quota.usedToday,
-          remainingToday: quota.remainingToday
-        }
+        code: "ENTITLEMENTS_UNAVAILABLE",
+        retryable: true,
+        error: "Unable to verify AI Assistant entitlement for this shop. Please retry."
       });
     }
-    const usageSnapshot = {
-      dailyLimit: aiConfig.dailyLimitPerTenant,
-      usedToday: quota.usedToday,
-      remainingToday: quota.remainingToday
-    };
+    if (!isFeatureEnabled(entitlements.featureFlags, "ai_assistant")) {
+      return res.status(403).json({
+        ok: false,
+        code: "FEATURE_DISABLED",
+        feature: "ai_assistant",
+        error: "AI Assistant is disabled for this shop by the administrator."
+      });
+    }
+    const effectiveDailyLimit = resolveEffectiveAiDailyLimit(
+      entitlements.aiDailyLimit,
+      aiConfig.dailyLimitPerTenant
+    );
+    if (effectiveDailyLimit === 0) {
+      return res.status(403).json({
+        ok: false,
+        code: "FEATURE_DISABLED",
+        feature: "ai_assistant",
+        error: "AI Assistant daily quota is set to 0 (disabled) for this shop."
+      });
+    }
     const wantsStream = validated.value.stream || (req.header("accept") || "").toLowerCase().includes("text/event-stream");
     const cached = aiHowToCache.get({
       model: aiConfig.model,
@@ -7668,6 +9997,26 @@ function createPosExpressApp(options) {
       input: validated.value
     });
     if (cached) {
+      let cachedUsage;
+      try {
+        const currentUsage = await aiQuotaStore.getUsage({
+          tenantUserId: user.id,
+          dailyLimit: effectiveDailyLimit,
+          nowMs: nowFn()
+        });
+        cachedUsage = {
+          dailyLimit: currentUsage.dailyLimit,
+          usedToday: currentUsage.usedToday,
+          remainingToday: currentUsage.remainingToday
+        };
+      } catch (err) {
+        return res.status(503).json({
+          ok: false,
+          code: err instanceof AiQuotaUnavailableError ? err.code : "AI_QUOTA_UNAVAILABLE",
+          retryable: true,
+          error: err instanceof AiQuotaUnavailableError ? err.message : "AI quota service is temporarily unavailable. Please retry."
+        });
+      }
       if (wantsStream) {
         res.status(200);
         res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
@@ -7686,7 +10035,7 @@ data: ${JSON.stringify({
             reply: cached.reply,
             model: cached.model,
             cached: true,
-            usage: usageSnapshot
+            usage: cachedUsage
           })}
 
 `
@@ -7698,9 +10047,83 @@ data: ${JSON.stringify({
         reply: cached.reply,
         model: cached.model,
         cached: true,
-        usage: usageSnapshot
+        usage: cachedUsage
       });
     }
+    const burst = aiMinuteLimiter.tryConsume(user.id, aiConfig.rateLimitPerMinute, nowFn());
+    if (!burst.allowed) {
+      res.setHeader("Retry-After", String(burst.retryAfterSeconds));
+      return res.status(429).json({
+        ok: false,
+        configured: true,
+        enabled: true,
+        code: "RATE_LIMIT_EXCEEDED",
+        error: `Too many AI requests in a short time. Please wait ${burst.retryAfterSeconds}s before asking again.`
+      });
+    }
+    const requestId = import_node_crypto5.default.randomUUID();
+    let reservation;
+    try {
+      reservation = await aiQuotaStore.reserve({
+        tenantUserId: user.id,
+        requestId,
+        dailyLimit: effectiveDailyLimit,
+        nowMs: nowFn()
+      });
+    } catch (err) {
+      aiMinuteLimiter.refund(user.id);
+      return res.status(503).json({
+        ok: false,
+        configured: true,
+        enabled: true,
+        code: err instanceof AiQuotaUnavailableError ? err.code : "AI_QUOTA_UNAVAILABLE",
+        retryable: true,
+        error: err instanceof AiQuotaUnavailableError ? err.message : "AI quota service is temporarily unavailable. Please retry."
+      });
+    }
+    if (!reservation.allowed) {
+      aiMinuteLimiter.refund(user.id);
+      if (reservation.status === "disabled") {
+        return res.status(403).json({
+          ok: false,
+          configured: true,
+          enabled: false,
+          code: "FEATURE_DISABLED",
+          feature: "ai_assistant",
+          error: "AI Assistant is disabled for this shop.",
+          usage: {
+            dailyLimit: reservation.dailyLimit,
+            usedToday: reservation.usedToday,
+            remainingToday: reservation.remainingToday
+          }
+        });
+      }
+      if (reservation.status === "cross_tenant_conflict") {
+        return res.status(409).json({
+          ok: false,
+          code: "QUOTA_REQUEST_CONFLICT",
+          error: "Quota reservation conflict detected. Please retry."
+        });
+      }
+      res.setHeader("Retry-After", "3600");
+      return res.status(429).json({
+        ok: false,
+        configured: true,
+        enabled: true,
+        code: "DAILY_LIMIT_REACHED",
+        error: `Daily AI Assistant limit (${reservation.dailyLimit} requests) reached for this store.`,
+        usage: {
+          dailyLimit: reservation.dailyLimit,
+          usedToday: reservation.usedToday,
+          remainingToday: reservation.remainingToday
+        }
+      });
+    }
+    const usageSnapshot = {
+      dailyLimit: reservation.dailyLimit,
+      usedToday: reservation.usedToday,
+      remainingToday: reservation.remainingToday
+    };
     const abortController = new AbortController();
     const onResponseClose = () => {
       if (!res.writableEnded) {
@@ -7710,6 +10133,17 @@ data: ${JSON.stringify({
     res.on("close", onResponseClose);
     let streamHeadersSent = false;
     let chunksSent = 0;
+    let streamCommitted = false;
+    let refunded = false;
+    let commitPromise = null;
+    const triggerCommitOnce = () => {
+      streamCommitted = true;
+      if (!commitPromise) {
+        commitPromise = aiQuotaStore.commit({ tenantUserId: user.id, requestId }).then(() => void 0).catch(() => {
+        });
+      }
+      return commitPromise;
+    };
     const ensureStreamHeaders = () => {
       if (!streamHeadersSent) {
         streamHeadersSent = true;
@@ -7728,6 +10162,7 @@ data: ${JSON.stringify({
         signal: abortController.signal,
         onChunk: wantsStream ? (delta, resolvedModel) => {
           if (res.writableEnded || abortController.signal.aborted) return;
+          void triggerCommitOnce();
           ensureStreamHeaders();
           chunksSent += 1;
           res.write(
@@ -7741,6 +10176,7 @@ data: ${JSON.stringify({
           );
         } : void 0
       });
+      await triggerCommitOnce();
       aiHowToCache.set({
         model: aiConfig.model,
         staffRole: staff.role,
@@ -7772,11 +10208,24 @@ data: ${JSON.stringify({
         usage: usageSnapshot
       });
     } catch (err) {
-      if (chunksSent === 0) {
-        aiUsageTracker.refund(user.id);
+      let updatedUsage = usageSnapshot;
+      if (chunksSent === 0 && !streamCommitted && !refunded) {
+        refunded = true;
+        aiMinuteLimiter.refund(user.id);
+        try {
+          const refundRes = await aiQuotaStore.refund({
+            tenantUserId: user.id,
+            requestId
+          });
+          updatedUsage = {
+            dailyLimit: reservation.dailyLimit,
+            usedToday: refundRes.usedToday,
+            remainingToday: Math.max(0, reservation.dailyLimit - refundRes.usedToday)
+          };
+        } catch {
+        }
       }
       const mapped = mapAiProviderError(err, Boolean(validated.value.attachment));
-      const updatedUsage = aiUsageTracker.getSnapshot(user.id, aiConfig);
       if (abortController.signal.aborted && res.writableEnded) {
         return;
       }
@@ -7809,47 +10258,105 @@ data: ${JSON.stringify({
       res.off("close", onResponseClose);
     }
   });
+  app.use("/api/omnichannel", requireTenantFeature("omnichannel"));
+  app.use("/api/integrations", (req, res, next) => {
+    if (req.path.includes("/webhooks") || req.path.includes("/shopify/oauth/callback")) {
+      return next();
+    }
+    return requireTenantFeature("external_integrations")(req, res, next);
+  });
   registerOmnichannelRoutes(app, {
-    adminSupabase,
+    adminSupabase: effectiveAdminSupabase,
     memoryStore: options?.omnichannelStoreOverride,
     authenticateReq,
     checkOpAccess,
     resolveStaff,
     whatsappEnv: options?.whatsappEnvOverride,
     whatsappSendOverride: options?.whatsappSendOverride,
-    onlineGatewayConfigured: options?.onlineGatewayConfigured
+    onlineGatewayConfigured: options?.onlineGatewayConfigured,
+    checkWebhookRateLimit: (req, res, scope) => enforceRateLimit(
+      req,
+      res,
+      scope === "webhook_whatsapp" ? RATE_LIMIT_RULES.WEBHOOK_WHATSAPP : RATE_LIMIT_RULES.WEBHOOK_INTEGRATION,
+      getClientIp(req)
+    ),
+    logSecurityEvent: async ({ eventType, req, metadata }) => {
+      await securityMonitor.log({
+        eventType,
+        ip: getClientIp(req),
+        route: req.path,
+        metadata
+      });
+    }
   });
   registerExternalIntegrationRoutes(app, {
-    adminSupabase,
+    adminSupabase: effectiveAdminSupabase,
     omnichannelMemoryStore: options?.omnichannelStoreOverride,
     integrationsMemoryStore: options?.integrationsStoreOverride,
     authenticateReq,
     checkOpAccess,
     resolveStaff,
     env: options?.externalIntegrationsEnvOverride,
-    fetchImpl: options?.externalFetchOverride
+    fetchImpl: options?.externalFetchOverride,
+    checkWebhookRateLimit: (req, res) => enforceRateLimit(req, res, RATE_LIMIT_RULES.WEBHOOK_INTEGRATION, getClientIp(req)),
+    logSecurityEvent: async ({ eventType, req, metadata }) => {
+      await securityMonitor.log({
+        eventType,
+        ip: getClientIp(req),
+        route: req.path,
+        metadata
+      });
+    }
   });
+  let bootSigningKeyHex;
+  try {
+    bootSigningKeyHex = getStaffSessionSigningKey().toString("hex");
+  } catch (err) {
+    if (!(err instanceof MissingSecuritySecretError)) {
+      throw err;
+    }
+    bootSigningKeyHex = void 0;
+  }
   registerSecurityAuthRoutes(app, {
-    adminSupabase,
+    adminSupabase: effectiveAdminSupabase,
     supabaseUrl: SUPABASE_URL,
     supabaseAnonKey: SUPABASE_ANON_KEY,
-    signingKey: SESSION_SIGNING_KEY,
+    signingKey: bootSigningKeyHex,
     memoryStore: options?.securityStoreOverride,
     env: options?.securityEnvOverride,
     passwordVerifierOverride: options?.securityPasswordVerifierOverride,
     nowMs: options?.securityNowMsOverride,
     authenticateReq
   });
+  app.use((err, _req, res, _next) => {
+    if (err instanceof MissingSecuritySecretError) {
+      return res.status(503).json({
+        ok: false,
+        code: err.code,
+        error: "Server security configuration is unavailable."
+      });
+    }
+    return res.status(500).json({
+      ok: false,
+      error: "Internal server error."
+    });
+  });
   return app;
 }
 // Annotate the CommonJS export names for ESM import in node:
 0 && (module.exports = {
   DEFAULT_INITIAL_FOUNDER_EMAIL,
+  EntitlementsUnavailableError,
+  StaffSessionUnavailableError,
   compareFounderEmails,
   createPosExpressApp,
+  decodeStaffTokenUnverifiedForRevocation,
   maskEmailForDiagnostics,
   normalizeEmailForComparison,
+  parseEnforceSubscriptionExpiry,
   resolveFounderEmailConfig,
-  verifyIsExplicitSuperAdminWithDiagnostics
+  signStaffToken,
+  verifyIsExplicitSuperAdminWithDiagnostics,
+  verifySignedStaffToken
 });
 module.exports = module.exports.createPosExpressApp();

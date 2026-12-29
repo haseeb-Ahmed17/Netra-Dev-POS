@@ -48,6 +48,9 @@ export interface TranslationStrings {
   emptyCartTitle: string;
   emptyCartDesc: string;
   customerOptionalPlaceholder: string;
+  customerNameInputPlaceholder: string;
+  customerContactLabel: string;
+  customerContactPlaceholder: string;
   discountLabel: string;
   subtotalLabel: string;
   taxLabel: string;
@@ -67,6 +70,8 @@ export interface TranslationStrings {
   exactAmount: string;
   changeDueLabel: string;
   insufficientCash: string;
+  invalidCashAmount: string;
+  shortfallLabel: string;
   completeSalePrint: string;
   lastSaleSuccess: string;
   viewDashboardLink: string;
@@ -231,6 +236,13 @@ export interface TranslationStrings {
   signInBtn: string;
   createAccountBtn: string;
   demoSignInBtn: string;
+  tryDemoBtn: string;
+  tryDemoNote: string;
+  demoBannerTitle: string;
+  demoBannerSubtitle: string;
+  exitDemoBtn: string;
+  demoAiUnavailableTitle: string;
+  demoAiUnavailableDesc: string;
   signingInLabel: string;
   loadingWorkspace: string;
   passwordMinLengthError: string;
@@ -421,7 +433,9 @@ export interface TranslationStrings {
 
   // Phase 4: Monthly/Yearly Sales & Profit Reports, Inventory Report, Offline Auto-Sync
   timeframeToday: string;
+  timeframeLastWeek: string;
   timeframeMonth: string;
+  timeframeLastMonth: string;
   timeframeYear: string;
   timeframeCustom: string;
   startDateLabel: string;
@@ -887,6 +901,9 @@ export const TRANSLATIONS: Record<Language, TranslationStrings> = {
     emptyCartTitle: 'Cart is empty',
     emptyCartDesc: 'Click "Add to Cart" on any product to calculate totals and generate a receipt.',
     customerOptionalPlaceholder: 'Customer name or phone (optional)',
+    customerNameInputPlaceholder: 'Customer name (optional)',
+    customerContactLabel: 'Contact Number',
+    customerContactPlaceholder: 'Phone / WhatsApp (optional)',
     discountLabel: 'Discount',
     subtotalLabel: 'Subtotal',
     taxLabel: 'Tax',
@@ -906,6 +923,8 @@ export const TRANSLATIONS: Record<Language, TranslationStrings> = {
     exactAmount: 'Exact',
     changeDueLabel: 'Change Due',
     insufficientCash: 'Cash tendered is less than the grand total.',
+    invalidCashAmount: 'Please enter a valid non-negative cash amount.',
+    shortfallLabel: 'Short by',
     completeSalePrint: 'Complete Sale & Print Receipt',
     lastSaleSuccess: 'Sale recorded and Executive Dashboard updated.',
     viewDashboardLink: 'View Dashboard',
@@ -940,7 +959,7 @@ export const TRANSLATIONS: Record<Language, TranslationStrings> = {
 
     transactionsTitle: 'Transaction Ledger',
     transactionsSubtitle: 'Complete record of completed bills and printable receipts',
-    searchReceiptsPlaceholder: 'Search receipt # or customer...',
+    searchReceiptsPlaceholder: 'Search receipt #, customer, or phone...',
     filterAllPayments: 'All Methods',
     customerCol: 'Customer',
     itemsCol: 'Items',
@@ -1065,6 +1084,13 @@ export const TRANSLATIONS: Record<Language, TranslationStrings> = {
     signInBtn: 'Sign In to Register',
     createAccountBtn: 'Create Shopkeeper Account',
     demoSignInBtn: 'Continue with Demo Store',
+    tryDemoBtn: 'Try Demo',
+    tryDemoNote: 'Explore with isolated sample data. Real stores and cloud records are never touched.',
+    demoBannerTitle: 'Demo Mode',
+    demoBannerSubtitle: 'Using isolated sample data only — changes never affect real stores, cloud sync, or AI quotas.',
+    exitDemoBtn: 'Exit Demo',
+    demoAiUnavailableTitle: 'AI Assistant Unavailable in Demo Mode',
+    demoAiUnavailableDesc: 'AI Assistant is disabled in Demo Mode to protect real store quotas. Sign in with a real store account to use AI.',
     signingInLabel: 'Signing in...',
     loadingWorkspace: 'Loading your store records...',
     passwordMinLengthError: 'Password must be at least 6 characters.',
@@ -1252,7 +1278,9 @@ export const TRANSLATIONS: Record<Language, TranslationStrings> = {
     paper80mm: '80mm',
 
     timeframeToday: 'Today',
+    timeframeLastWeek: 'Last Week',
     timeframeMonth: 'This Month',
+    timeframeLastMonth: 'Last Month',
     timeframeYear: 'This Year',
     timeframeCustom: 'Custom Range',
     startDateLabel: 'From',
@@ -1711,6 +1739,9 @@ export const TRANSLATIONS: Record<Language, TranslationStrings> = {
     emptyCartTitle: 'کارٹ خالی ہے',
     emptyCartDesc: 'رقم کا حساب لگانے اور رسید بنانے کے لیے کسی بھی آئٹم پر "کارٹ میں شامل کریں" دبائیں۔',
     customerOptionalPlaceholder: 'گاہک کا نام یا فون نمبر (اختیاری)',
+    customerNameInputPlaceholder: 'گاہک کا نام (اختیاری)',
+    customerContactLabel: 'رابطہ نمبر',
+    customerContactPlaceholder: 'فون / واٹس ایپ نمبر (اختیاری)',
     discountLabel: 'رعایت',
     subtotalLabel: 'ذیلی کل',
     taxLabel: 'ٹیکس',
@@ -1730,6 +1761,8 @@ export const TRANSLATIONS: Record<Language, TranslationStrings> = {
     exactAmount: 'پوری رقم',
     changeDueLabel: 'واپسی رقم',
     insufficientCash: 'وصول شدہ نقد رقم کل بل سے کم ہے۔',
+    invalidCashAmount: 'براہ کرم درست نقد رقم درج کریں۔',
+    shortfallLabel: 'کم رقم',
     completeSalePrint: 'سیل مکمل کریں اور رسید پرنٹ کریں',
     lastSaleSuccess: 'سیل ریکارڈ ہو گئی اور ایگزیکٹو ڈیش بورڈ اپڈیٹ ہو گیا۔',
     viewDashboardLink: 'ڈیش بورڈ دیکھیں',
@@ -1764,7 +1797,7 @@ export const TRANSLATIONS: Record<Language, TranslationStrings> = {
 
     transactionsTitle: 'لین دین کا ریکارڈ',
     transactionsSubtitle: 'مکمل بلز اور پرنٹ ایبل رسیدوں کی مکمل فہرست',
-    searchReceiptsPlaceholder: 'رسید نمبر یا گاہک تلاش کریں...',
+    searchReceiptsPlaceholder: 'رسید نمبر، گاہک یا فون تلاش کریں...',
     filterAllPayments: 'تمام طریقے',
     customerCol: 'گاہک',
     itemsCol: 'اشیاء',
@@ -1889,6 +1922,13 @@ export const TRANSLATIONS: Record<Language, TranslationStrings> = {
     signInBtn: 'رجسٹر میں لاگ ان کریں',
     createAccountBtn: 'نیا دکاندار اکاؤنٹ بنائیں',
     demoSignInBtn: 'ڈیمو اسٹور کے ساتھ جاری رکھیں',
+    tryDemoBtn: 'ڈیمو آزمائیں',
+    tryDemoNote: 'الگ نمونہ ڈیٹا کے ساتھ تجربہ کریں۔ اصل دکان یا کلاؤڈ ڈیٹا کبھی متاثر نہیں ہوگا۔',
+    demoBannerTitle: 'ڈیمو موڈ',
+    demoBannerSubtitle: 'صرف الگ نمونہ ڈیٹا استعمال ہو رہا ہے — تبدیلیاں اصل دکان، کلاؤڈ سنک یا AI کوٹہ پر اثر نہیں ڈالتیں۔',
+    exitDemoBtn: 'ڈیمو بند کریں',
+    demoAiUnavailableTitle: 'ڈیمو موڈ میں AI اسسٹنٹ دستیاب نہیں',
+    demoAiUnavailableDesc: 'اصل دکانوں کے AI کوٹے کی حفاظت کے لیے ڈیمو موڈ میں AI اسسٹنٹ بند ہے۔ AI استعمال کرنے کے لیے اصل اکاؤنٹ سے لاگ ان کریں۔',
     signingInLabel: 'لاگ ان ہو رہا ہے...',
     loadingWorkspace: 'آپ کی دکان کا ڈیٹا لوڈ ہو رہا ہے...',
     passwordMinLengthError: 'پاس ورڈ کم از کم 6 حروف کا ہونا چاہیے۔',
@@ -2076,7 +2116,9 @@ export const TRANSLATIONS: Record<Language, TranslationStrings> = {
     paper80mm: '80mm',
 
     timeframeToday: 'آج',
+    timeframeLastWeek: 'گزشتہ ہفتے',
     timeframeMonth: 'اس ماہ',
+    timeframeLastMonth: 'گزشتہ ماہ',
     timeframeYear: 'اس سال',
     timeframeCustom: 'مخصوص تاریخ',
     startDateLabel: 'شروع تاریخ',

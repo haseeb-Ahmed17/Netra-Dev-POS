@@ -208,6 +208,544 @@ export class AiUsageTracker {
   }
 }
 
+export class AiQuotaUnavailableError extends Error {
+  readonly code = 'AI_QUOTA_UNAVAILABLE';
+  readonly httpStatus = 503;
+
+  constructor(message = 'AI quota service is temporarily unavailable. Please retry.') {
+    super(message);
+    this.name = 'AiQuotaUnavailableError';
+  }
+}
+
+export type AiQuotaReservationStatus =
+  | 'reserved'
+  | 'committed'
+  | 'refunded'
+  | 'limit_reached'
+  | 'disabled'
+  | 'cross_tenant_conflict'
+  | 'not_found';
+
+export interface AiQuotaReservationResult {
+  allowed: boolean;
+  status: AiQuotaReservationStatus;
+  usageDate: string;
+  usedToday: number;
+  remainingToday: number;
+  dailyLimit: number;
+  alreadyReserved?: boolean;
+}
+
+export interface AiQuotaFinalizeResult {
+  ok: boolean;
+  status: 'committed' | 'refunded' | 'already_committed' | 'already_refunded' | 'cross_tenant_conflict' | 'not_found';
+  usageDate: string;
+  usedToday: number;
+  remainingToday: number;
+}
+
+export interface AiQuotaUsageResult {
+  usageDate: string;
+  usedToday: number;
+  remainingToday: number;
+  dailyLimit: number;
+}
+
+export interface AiQuotaStore {
+  reserve(params: {
+    tenantUserId: string;
+    requestId: string;
+    dailyLimit: number;
+    usageDate?: string;
+    nowMs?: number;
+  }): Promise<AiQuotaReservationResult>;
+  commit(params: {
+    tenantUserId: string;
+    requestId: string;
+  }): Promise<AiQuotaFinalizeResult>;
+  refund(params: {
+    tenantUserId: string;
+    requestId: string;
+  }): Promise<AiQuotaFinalizeResult>;
+  getUsage(params: {
+    tenantUserId: string;
+    dailyLimit: number;
+    usageDate?: string;
+    nowMs?: number;
+  }): Promise<AiQuotaUsageResult>;
+}
+
+export function getUtcUsageDate(nowMs = Date.now()): string {
+  return new Date(nowMs).toISOString().slice(0, 10);
+}
+
+interface RpcSupabaseLike {
+  rpc: (
+    fn: string,
+    args?: Record<string, unknown>
+  ) => PromiseLike<{ data: unknown; error: { message?: string; code?: string } | null }>;
+}
+
+function firstRpcRow(data: unknown): Record<string, unknown> | null {
+  if (Array.isArray(data)) {
+    const first = data[0];
+    return first && typeof first === 'object' ? (first as Record<string, unknown>) : null;
+  }
+  return data && typeof data === 'object' ? (data as Record<string, unknown>) : null;
+}
+
+function toNonNegativeInt(val: unknown, fallback = 0): number {
+  const num = Number(val);
+  if (!Number.isFinite(num) || num < 0) return fallback;
+  return Math.floor(num);
+}
+
+export class SupabaseAiQuotaStore implements AiQuotaStore {
+  private readonly adminClient: RpcSupabaseLike | null;
+
+  constructor(adminClient: RpcSupabaseLike | null) {
+    this.adminClient = adminClient;
+  }
+
+  private requireClient(): RpcSupabaseLike {
+    if (!this.adminClient) {
+      throw new AiQuotaUnavailableError(
+        'AI quota database client is not configured on the server.'
+      );
+    }
+    return this.adminClient;
+  }
+
+  async reserve(params: {
+    tenantUserId: string;
+    requestId: string;
+    dailyLimit: number;
+    usageDate?: string;
+    nowMs?: number;
+  }): Promise<AiQuotaReservationResult> {
+    const client = this.requireClient();
+    const usageDate = params.usageDate || getUtcUsageDate(params.nowMs);
+    let data: unknown;
+    let error: { message?: string; code?: string } | null = null;
+    try {
+      const res = await client.rpc('reserve_ai_daily_quota', {
+        p_user_id: params.tenantUserId,
+        p_request_id: params.requestId,
+        p_daily_limit: params.dailyLimit,
+        p_usage_date: usageDate,
+      });
+      data = res.data;
+      error = res.error;
+    } catch (err) {
+      throw new AiQuotaUnavailableError(
+        err instanceof Error ? 'Unable to reach AI quota service.' : 'AI quota service error.'
+      );
+    }
+    if (error) {
+      throw new AiQuotaUnavailableError('AI quota reservation failed. Please retry shortly.');
+    }
+    const row = firstRpcRow(data);
+    if (!row) {
+      throw new AiQuotaUnavailableError('AI quota service returned an empty reservation response.');
+    }
+    const rawStatus = String(row.status || 'limit_reached') as AiQuotaReservationStatus;
+    const allowed = row.allowed === true;
+    const usedToday = toNonNegativeInt(row.used_count, 0);
+    const dailyLimit = toNonNegativeInt(row.daily_limit, Math.max(0, params.dailyLimit));
+    const remainingToday = toNonNegativeInt(
+      row.remaining_count,
+      Math.max(0, dailyLimit - usedToday)
+    );
+    return {
+      allowed,
+      status: rawStatus,
+      usageDate: typeof row.usage_date === 'string' ? row.usage_date : usageDate,
+      usedToday,
+      remainingToday,
+      dailyLimit,
+      alreadyReserved: row.already_reserved === true,
+    };
+  }
+
+  async commit(params: {
+    tenantUserId: string;
+    requestId: string;
+  }): Promise<AiQuotaFinalizeResult> {
+    const client = this.requireClient();
+    let data: unknown;
+    let error: { message?: string; code?: string } | null = null;
+    try {
+      const res = await client.rpc('commit_ai_daily_quota', {
+        p_user_id: params.tenantUserId,
+        p_request_id: params.requestId,
+      });
+      data = res.data;
+      error = res.error;
+    } catch {
+      throw new AiQuotaUnavailableError('AI quota commit failed. Please retry shortly.');
+    }
+    if (error) {
+      throw new AiQuotaUnavailableError('AI quota commit failed. Please retry shortly.');
+    }
+    const row = firstRpcRow(data);
+    if (!row) {
+      throw new AiQuotaUnavailableError('AI quota service returned an empty commit response.');
+    }
+    return {
+      ok: row.ok === true,
+      status: String(row.status || 'not_found') as AiQuotaFinalizeResult['status'],
+      usageDate: typeof row.usage_date === 'string' ? row.usage_date : getUtcUsageDate(),
+      usedToday: toNonNegativeInt(row.used_count, 0),
+      remainingToday: toNonNegativeInt(row.remaining_count, 0),
+    };
+  }
+
+  async refund(params: {
+    tenantUserId: string;
+    requestId: string;
+  }): Promise<AiQuotaFinalizeResult> {
+    const client = this.requireClient();
+    let data: unknown;
+    let error: { message?: string; code?: string } | null = null;
+    try {
+      const res = await client.rpc('refund_ai_daily_quota', {
+        p_user_id: params.tenantUserId,
+        p_request_id: params.requestId,
+      });
+      data = res.data;
+      error = res.error;
+    } catch {
+      throw new AiQuotaUnavailableError('AI quota refund failed. Please retry shortly.');
+    }
+    if (error) {
+      throw new AiQuotaUnavailableError('AI quota refund failed. Please retry shortly.');
+    }
+    const row = firstRpcRow(data);
+    if (!row) {
+      throw new AiQuotaUnavailableError('AI quota service returned an empty refund response.');
+    }
+    return {
+      ok: row.ok === true,
+      status: String(row.status || 'not_found') as AiQuotaFinalizeResult['status'],
+      usageDate: typeof row.usage_date === 'string' ? row.usage_date : getUtcUsageDate(),
+      usedToday: toNonNegativeInt(row.used_count, 0),
+      remainingToday: toNonNegativeInt(row.remaining_count, 0),
+    };
+  }
+
+  async getUsage(params: {
+    tenantUserId: string;
+    dailyLimit: number;
+    usageDate?: string;
+    nowMs?: number;
+  }): Promise<AiQuotaUsageResult> {
+    const client = this.requireClient();
+    const usageDate = params.usageDate || getUtcUsageDate(params.nowMs);
+    let data: unknown;
+    let error: { message?: string; code?: string } | null = null;
+    try {
+      const res = await client.rpc('get_ai_daily_quota_usage', {
+        p_user_id: params.tenantUserId,
+        p_daily_limit: params.dailyLimit,
+        p_usage_date: usageDate,
+      });
+      data = res.data;
+      error = res.error;
+    } catch {
+      throw new AiQuotaUnavailableError('Unable to read AI quota usage. Please retry shortly.');
+    }
+    if (error) {
+      throw new AiQuotaUnavailableError('Unable to read AI quota usage. Please retry shortly.');
+    }
+    const row = firstRpcRow(data);
+    if (!row) {
+      throw new AiQuotaUnavailableError('AI quota service returned an empty usage response.');
+    }
+    const dailyLimit = toNonNegativeInt(row.daily_limit, Math.max(0, params.dailyLimit));
+    const usedToday = toNonNegativeInt(row.used_count, 0);
+    const remainingToday = toNonNegativeInt(
+      row.remaining_count,
+      Math.max(0, dailyLimit - usedToday)
+    );
+    return {
+      usageDate: typeof row.usage_date === 'string' ? row.usage_date : usageDate,
+      usedToday,
+      remainingToday,
+      dailyLimit,
+    };
+  }
+}
+
+/**
+ * Test-only in-memory implementation mirroring the PostgreSQL RPC state machine
+ * (reserve / commit / refund / getUsage). Never used as a production fallback.
+ */
+export class MemoryAiQuotaStore implements AiQuotaStore {
+  private readonly usage = new Map<string, number>();
+  private readonly reservations = new Map<
+    string,
+    {
+      tenantUserId: string;
+      usageDate: string;
+      status: 'reserved' | 'committed' | 'refunded';
+      dailyLimit: number;
+    }
+  >();
+  public failOperation: 'none' | 'reserve' | 'commit' | 'refund' | 'getUsage' | 'all' = 'none';
+  public clockFn: () => number = () => Date.now();
+
+  private key(tenantUserId: string, usageDate: string): string {
+    return `${tenantUserId}::${usageDate}`;
+  }
+
+  private maybeThrow(op: 'reserve' | 'commit' | 'refund' | 'getUsage'): void {
+    if (this.failOperation === 'all' || this.failOperation === op) {
+      throw new AiQuotaUnavailableError(`Simulated quota DB outage during ${op}.`);
+    }
+  }
+
+  async reserve(params: {
+    tenantUserId: string;
+    requestId: string;
+    dailyLimit: number;
+    usageDate?: string;
+    nowMs?: number;
+  }): Promise<AiQuotaReservationResult> {
+    this.maybeThrow('reserve');
+    const usageDate = params.usageDate || getUtcUsageDate(params.nowMs ?? this.clockFn());
+    const dailyLimit = Math.max(0, Math.floor(params.dailyLimit));
+    const usageKey = this.key(params.tenantUserId, usageDate);
+
+    const existing = this.reservations.get(params.requestId);
+    if (existing) {
+      if (existing.tenantUserId !== params.tenantUserId) {
+        return {
+          allowed: false,
+          status: 'cross_tenant_conflict',
+          usageDate: existing.usageDate,
+          usedToday: this.usage.get(usageKey) ?? 0,
+          remainingToday: Math.max(0, dailyLimit - (this.usage.get(usageKey) ?? 0)),
+          dailyLimit,
+        };
+      }
+      const currentUsed = this.usage.get(this.key(existing.tenantUserId, existing.usageDate)) ?? 0;
+      const isAllowed = existing.status === 'reserved' || existing.status === 'committed';
+      return {
+        allowed: isAllowed,
+        status: existing.status,
+        usageDate: existing.usageDate,
+        usedToday: currentUsed,
+        remainingToday: Math.max(0, existing.dailyLimit - currentUsed),
+        dailyLimit: existing.dailyLimit,
+        alreadyReserved: true,
+      };
+    }
+
+    const currentUsed = this.usage.get(usageKey) ?? 0;
+    if (dailyLimit === 0) {
+      return {
+        allowed: false,
+        status: 'disabled',
+        usageDate,
+        usedToday: currentUsed,
+        remainingToday: 0,
+        dailyLimit: 0,
+      };
+    }
+
+    if (currentUsed >= dailyLimit) {
+      return {
+        allowed: false,
+        status: 'limit_reached',
+        usageDate,
+        usedToday: currentUsed,
+        remainingToday: 0,
+        dailyLimit,
+      };
+    }
+
+    const nextUsed = currentUsed + 1;
+    this.usage.set(usageKey, nextUsed);
+    this.reservations.set(params.requestId, {
+      tenantUserId: params.tenantUserId,
+      usageDate,
+      status: 'reserved',
+      dailyLimit,
+    });
+    return {
+      allowed: true,
+      status: 'reserved',
+      usageDate,
+      usedToday: nextUsed,
+      remainingToday: Math.max(0, dailyLimit - nextUsed),
+      dailyLimit,
+      alreadyReserved: false,
+    };
+  }
+
+  async commit(params: {
+    tenantUserId: string;
+    requestId: string;
+  }): Promise<AiQuotaFinalizeResult> {
+    this.maybeThrow('commit');
+    const existing = this.reservations.get(params.requestId);
+    if (!existing) {
+      return {
+        ok: false,
+        status: 'not_found',
+        usageDate: getUtcUsageDate(this.clockFn()),
+        usedToday: 0,
+        remainingToday: 0,
+      };
+    }
+    const usageKey = this.key(existing.tenantUserId, existing.usageDate);
+    const usedToday = this.usage.get(usageKey) ?? 0;
+    if (existing.tenantUserId !== params.tenantUserId) {
+      return {
+        ok: false,
+        status: 'cross_tenant_conflict',
+        usageDate: existing.usageDate,
+        usedToday,
+        remainingToday: Math.max(0, existing.dailyLimit - usedToday),
+      };
+    }
+    if (existing.status === 'committed') {
+      return {
+        ok: true,
+        status: 'already_committed',
+        usageDate: existing.usageDate,
+        usedToday,
+        remainingToday: Math.max(0, existing.dailyLimit - usedToday),
+      };
+    }
+    if (existing.status === 'refunded') {
+      return {
+        ok: false,
+        status: 'already_refunded',
+        usageDate: existing.usageDate,
+        usedToday,
+        remainingToday: Math.max(0, existing.dailyLimit - usedToday),
+      };
+    }
+    existing.status = 'committed';
+    return {
+      ok: true,
+      status: 'committed',
+      usageDate: existing.usageDate,
+      usedToday,
+      remainingToday: Math.max(0, existing.dailyLimit - usedToday),
+    };
+  }
+
+  async refund(params: {
+    tenantUserId: string;
+    requestId: string;
+  }): Promise<AiQuotaFinalizeResult> {
+    this.maybeThrow('refund');
+    const existing = this.reservations.get(params.requestId);
+    if (!existing) {
+      return {
+        ok: false,
+        status: 'not_found',
+        usageDate: getUtcUsageDate(this.clockFn()),
+        usedToday: 0,
+        remainingToday: 0,
+      };
+    }
+    const usageKey = this.key(existing.tenantUserId, existing.usageDate);
+    const usedToday = this.usage.get(usageKey) ?? 0;
+    if (existing.tenantUserId !== params.tenantUserId) {
+      return {
+        ok: false,
+        status: 'cross_tenant_conflict',
+        usageDate: existing.usageDate,
+        usedToday,
+        remainingToday: Math.max(0, existing.dailyLimit - usedToday),
+      };
+    }
+    if (existing.status === 'refunded') {
+      return {
+        ok: true,
+        status: 'already_refunded',
+        usageDate: existing.usageDate,
+        usedToday,
+        remainingToday: Math.max(0, existing.dailyLimit - usedToday),
+      };
+    }
+    if (existing.status === 'committed') {
+      return {
+        ok: false,
+        status: 'already_committed',
+        usageDate: existing.usageDate,
+        usedToday,
+        remainingToday: Math.max(0, existing.dailyLimit - usedToday),
+      };
+    }
+    const nextUsed = Math.max(0, usedToday - 1);
+    this.usage.set(usageKey, nextUsed);
+    existing.status = 'refunded';
+    return {
+      ok: true,
+      status: 'refunded',
+      usageDate: existing.usageDate,
+      usedToday: nextUsed,
+      remainingToday: Math.max(0, existing.dailyLimit - nextUsed),
+    };
+  }
+
+  async getUsage(params: {
+    tenantUserId: string;
+    dailyLimit: number;
+    usageDate?: string;
+    nowMs?: number;
+  }): Promise<AiQuotaUsageResult> {
+    this.maybeThrow('getUsage');
+    const usageDate = params.usageDate || getUtcUsageDate(params.nowMs ?? this.clockFn());
+    const dailyLimit = Math.max(0, Math.floor(params.dailyLimit));
+    const usedToday = this.usage.get(this.key(params.tenantUserId, usageDate)) ?? 0;
+    return {
+      usageDate,
+      usedToday,
+      remainingToday: Math.max(0, dailyLimit - usedToday),
+      dailyLimit,
+    };
+  }
+}
+
+export class AiMinuteRateLimiter {
+  private readonly store = new Map<string, number[]>();
+
+  tryConsume(
+    tenantUserId: string,
+    rateLimitPerMinute: number,
+    nowMs = Date.now()
+  ): { allowed: true } | { allowed: false; retryAfterSeconds: number } {
+    const existing = (this.store.get(tenantUserId) ?? []).filter(
+      (ts) => nowMs - ts < 60_000
+    );
+    if (existing.length >= rateLimitPerMinute) {
+      const oldestTs = existing[0] ?? nowMs;
+      const retryAfterSeconds = Math.max(
+        1,
+        Math.ceil((60_000 - (nowMs - oldestTs)) / 1000)
+      );
+      this.store.set(tenantUserId, existing);
+      return { allowed: false, retryAfterSeconds };
+    }
+    existing.push(nowMs);
+    this.store.set(tenantUserId, existing);
+    return { allowed: true };
+  }
+
+  refund(tenantUserId: string): void {
+    const existing = this.store.get(tenantUserId);
+    if (existing && existing.length > 0) {
+      existing.pop();
+    }
+  }
+}
+
 export interface ValidatedAiAssistInput {
   prompt: string;
   languageMode: AiAssistantLanguageMode;
@@ -219,7 +757,6 @@ export interface ValidatedAiAssistInput {
   } | null;
   shopName?: string;
   activeBranchName?: string;
-  customPermissions?: string[];
   stream: boolean;
 }
 
@@ -341,12 +878,6 @@ export function validateAiAssistRequestBody(
     }
   }
 
-  const customPermissions = Array.isArray(body.customPermissions)
-    ? body.customPermissions
-        .filter((p): p is string => typeof p === 'string')
-        .slice(0, 30)
-    : undefined;
-
   const rawBranchName =
     typeof body.activeBranchName === 'string'
       ? body.activeBranchName
@@ -370,22 +901,29 @@ export function validateAiAssistRequestBody(
       activeBranchName: rawBranchName
         ? sanitizeTextForAi(rawBranchName, 60)
         : undefined,
-      customPermissions,
       stream: body.stream === true,
     },
   };
 }
 
-export function buildAiAssistantStatusPayload(
-  tenantUserId: string,
+export function buildAiAssistantStatusPayloadFromUsage(
   config: AiAssistantConfig,
-  tracker: AiUsageTracker
+  usage: { dailyLimit: number; usedToday: number; remainingToday: number },
+  options?: { featureEnabled?: boolean }
 ): AiAssistantStatusResponse {
-  const usage = tracker.getSnapshot(tenantUserId, config);
-  const available = config.enabled && config.configured && usage.remainingToday > 0;
+  const featureEnabled = options?.featureEnabled !== false;
+  const tenantDisabled = usage.dailyLimit === 0;
+  const available =
+    config.enabled &&
+    config.configured &&
+    featureEnabled &&
+    !tenantDisabled &&
+    usage.remainingToday > 0;
   let reason: string | undefined;
   if (!config.enabled) {
     reason = 'AI Assistant is disabled by server configuration.';
+  } else if (!featureEnabled || tenantDisabled) {
+    reason = 'AI Assistant is disabled for this shop by the administrator.';
   } else if (!config.configured) {
     reason =
       'Server AI provider credentials (OPENROUTER_API_KEY) are not configured. All POS features continue working normally.';
@@ -396,7 +934,7 @@ export function buildAiAssistantStatusPayload(
   return {
     available,
     configured: config.configured,
-    enabled: config.enabled,
+    enabled: config.enabled && featureEnabled && !tenantDisabled,
     model: config.model,
     dailyLimit: usage.dailyLimit,
     usedToday: usage.usedToday,
@@ -404,6 +942,15 @@ export function buildAiAssistantStatusPayload(
     maxImageBytes: config.maxImageBytes,
     reason,
   };
+}
+
+export function buildAiAssistantStatusPayload(
+  tenantUserId: string,
+  config: AiAssistantConfig,
+  tracker: AiUsageTracker
+): AiAssistantStatusResponse {
+  const usage = tracker.getSnapshot(tenantUserId, config);
+  return buildAiAssistantStatusPayloadFromUsage(config, usage);
 }
 
 /**

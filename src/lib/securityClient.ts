@@ -6,6 +6,12 @@ import {
   verifyAppPinHashAsync,
 } from './pinSecurity';
 import {
+  DEMO_APP_PIN_STATE_KEY,
+  DEMO_APP_PIN_UNLOCKED_KEY,
+  isDemoContext,
+  isDemoUserId,
+} from './demoMode';
+import {
   getAuthenticatedRequestHeaders,
   supabase,
 } from './supabaseClient';
@@ -18,11 +24,25 @@ const APP_PIN_MAX_ATTEMPTS = 5;
 const APP_PIN_LOCKOUT_MS = 5 * 60 * 1000;
 
 function appPinStateStorageKey(userId: string): string {
+  if (isDemoUserId(userId)) {
+    return DEMO_APP_PIN_STATE_KEY;
+  }
   return `smartbitz_app_pin_state_${userId}_v1`;
 }
 
 function appPinUnlockedSessionKey(userId: string): string {
+  if (isDemoUserId(userId)) {
+    return DEMO_APP_PIN_UNLOCKED_KEY;
+  }
   return `smartbitz_app_pin_unlocked_${userId}_v1`;
+}
+
+export function getAppPinStateStorageKey(userId: string): string {
+  return appPinStateStorageKey(userId);
+}
+
+export function getAppPinUnlockedSessionKey(userId: string): string {
+  return appPinUnlockedSessionKey(userId);
 }
 
 function readLocalStorageJson<T>(key: string): T | null {
@@ -161,6 +181,9 @@ async function fetchAuthenticatedSecurityApi(
   path: string,
   init: Omit<RequestInit, 'headers'>
 ): Promise<Response> {
+  if (isDemoContext()) {
+    throw new Error('Account security changes are disabled in Demo Mode.');
+  }
   const headers = await getAuthenticatedRequestHeaders(false);
   const url = resolveApiUrl(path);
   let res = await fetch(url, { ...init, headers });
@@ -187,6 +210,14 @@ export async function fetchAccountSecuritySettings(
   error?: string;
 }> {
   const localState = await loadAppPinState(userId);
+  if (isDemoContext(userId)) {
+    return {
+      ok: false,
+      offline: true,
+      localState,
+      error: 'Account security settings are disabled in Demo Mode.',
+    };
+  }
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
     return {
       ok: false,
@@ -237,6 +268,9 @@ export async function setOrChangeAppPin(params: {
   currentPin?: string;
   currentPassword?: string;
 }): Promise<{ summary: AccountSecuritySettingsSummary; localState: AppPinLocalState }> {
+  if (isDemoContext(params.userId)) {
+    throw new Error('App PIN changes are disabled in Demo Mode.');
+  }
   const cleanPin = params.newPin.trim();
   if (!isValidAppPinFormat(cleanPin)) {
     throw new Error('App PIN must be 4 to 6 numeric digits.');
@@ -280,6 +314,9 @@ export async function disableAppPin(params: {
   currentPin?: string;
   currentPassword?: string;
 }): Promise<AccountSecuritySettingsSummary> {
+  if (isDemoContext(params.userId)) {
+    throw new Error('App PIN changes are disabled in Demo Mode.');
+  }
   const res = await fetchAuthenticatedSecurityApi('/api/security/app-pin/disable', {
     method: 'POST',
     body: JSON.stringify({
@@ -339,7 +376,7 @@ export async function verifyAppPinUnlock(params: {
     };
   }
 
-  if (!params.isOffline) {
+  if (!params.isOffline && !isDemoContext(params.userId)) {
     try {
       const headers = await getAuthenticatedRequestHeaders();
       const res = await fetch(resolveApiUrl('/api/security/app-pin/verify'), {

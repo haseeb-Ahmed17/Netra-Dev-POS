@@ -12,6 +12,12 @@ import type {
   SyncHistoryEntry,
   WhatsAppMessageLog,
 } from '../types';
+import {
+  DEMO_EXTENDED_KEY,
+  DEMO_SHOP_NAME,
+  DEMO_USER_ID,
+  isDemoUserId,
+} from './demoMode';
 import { idbGetItem, idbSetItem, idbSetItemDetailed } from './indexedDbStore';
 
 export interface ExtendedWorkspaceModules {
@@ -30,7 +36,22 @@ export interface ExtendedWorkspaceModules {
 }
 
 function extStorageKey(userId: string): string {
+  if (isDemoUserId(userId)) {
+    return DEMO_EXTENDED_KEY;
+  }
   return `khaas_pos_extended_${userId}_v1`;
+}
+
+export function getExtendedModulesStorageKey(userId: string): string {
+  return extStorageKey(userId);
+}
+
+export async function resetDemoExtendedModules(
+  shopName: string = DEMO_SHOP_NAME
+): Promise<ExtendedWorkspaceModules> {
+  const fresh = createDefaultExtendedModules(shopName);
+  await saveExtendedModulesAsync(DEMO_USER_ID, fresh);
+  return fresh;
 }
 
 export function createDefaultExtendedModules(

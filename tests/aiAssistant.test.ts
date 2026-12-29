@@ -7,6 +7,7 @@ import path from 'node:path';
 import {
   AiProviderError,
   DEFAULT_AI_ASSISTANT_MODEL,
+  MemoryAiQuotaStore,
   OPENROUTER_CHAT_COMPLETIONS_URL,
   isSafeCacheablePosQuery,
   type OpenRouterMessage,
@@ -49,7 +50,10 @@ async function withServer(
   options: CreatePosExpressAppOptions | undefined,
   fn: (baseUrl: string) => Promise<void>
 ): Promise<void> {
-  const app = createPosExpressApp(options);
+  const app = createPosExpressApp({
+    aiQuotaStoreOverride: new MemoryAiQuotaStore(),
+    ...(options || {}),
+  });
   const server = http.createServer(app);
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
   const address = server.address();
@@ -557,7 +561,7 @@ async function runTests(): Promise<void> {
       assert(sseQuery.chunks.length === 2, 'Expected 2 streamed chunks');
       assert(Boolean(sseQuery.done?.ok), 'Expected done SSE event');
 
-      // 6g. Repeated safe generic query hits cache without invoking generator again (consumes 4/5)
+      // 6g. Repeated safe generic query hits cache BEFORE quota reservation (stays at 3/5)
       const callsBeforeCache = capturedCalls.length;
       const cachedQuery = await requestJson(
         baseUrl,
@@ -572,16 +576,29 @@ async function runTests(): Promise<void> {
       assertEqual(cachedQuery.status, 200, 'Cached query should return 200');
       assertEqual(cachedQuery.json.cached, true, 'Repeated generic POS query should hit safe cache');
       assertEqual(capturedCalls.length, callsBeforeCache, 'Cache hit must not call OpenRouter again');
+      assertEqual(
+        (cachedQuery.json.usage as { usedToday?: number } | undefined)?.usedToday,
+        3,
+        'Cache hit must NOT consume daily quota'
+      );
 
-      // 6h. 5th query (consumes 5/5) then 6th hits daily limit (429)
-      const fifth = await requestJson(
+      // 6h. 4th and 5th unique queries consume 4/5 and 5/5, then 6th hits daily limit (429)
+      const fourth = await requestJson(
         baseUrl,
         'POST',
         '/api/ai/assist',
         { prompt: 'How do expenses work in SmartBitz POS?' },
         { 'x-test-tenant': 'tenant-a' }
       );
-      assertEqual(fifth.status, 200, '5th request should succeed');
+      assertEqual(fourth.status, 200, '4th unique request should succeed');
+      const fifth = await requestJson(
+        baseUrl,
+        'POST',
+        '/api/ai/assist',
+        { prompt: 'How do branches work in SmartBitz POS?' },
+        { 'x-test-tenant': 'tenant-a' }
+      );
+      assertEqual(fifth.status, 200, '5th unique request should succeed');
       const limitHit = await requestJson(
         baseUrl,
         'POST',

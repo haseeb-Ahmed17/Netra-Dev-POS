@@ -25,8 +25,25 @@ export function getStaffSessionHeaderToken(): string | null {
   return activeStaffSessionToken;
 }
 
-const staffSessionAwareFetch: typeof fetch = (input, init) => {
-  if (!activeStaffSessionToken) {
+function isSupabaseAuthUrl(input: RequestInfo | URL): boolean {
+  const rawUrl =
+    typeof input === 'string'
+      ? input
+      : input instanceof URL
+        ? input.toString()
+        : input.url;
+  try {
+    const base =
+      typeof window !== 'undefined' ? window.location.origin : 'https://localhost';
+    const parsed = new URL(rawUrl, base);
+    return /\/auth\/v1(?:\/|$)/i.test(parsed.pathname);
+  } catch {
+    return /\/auth\/v1(?:\/|\?|$)/i.test(rawUrl);
+  }
+}
+
+export const staffSessionAwareFetch: typeof fetch = (input, init) => {
+  if (!activeStaffSessionToken || isSupabaseAuthUrl(input)) {
     return fetch(input, init);
   }
   const headers = new Headers(init?.headers);

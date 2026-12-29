@@ -121,6 +121,16 @@ export interface OmnichannelRouteDeps<TUser extends VerifiedTenantUser = Verifie
     phone: string;
     text: string;
   }) => Promise<{ delivered: boolean; providerMessageId?: string; error?: string }>;
+  checkWebhookRateLimit?: (
+    req: Request,
+    res: Response,
+    scope: 'webhook_whatsapp'
+  ) => Promise<boolean>;
+  logSecurityEvent?: (input: {
+    eventType: 'unauthorized_request' | 'rate_limit_exceeded';
+    req: Request;
+    metadata?: Record<string, unknown>;
+  }) => Promise<void>;
 }
 
 const storefrontRateBuckets = new Map<string, { count: number; resetAt: number }>();
@@ -1089,7 +1099,10 @@ export function registerOmnichannelRoutes<TUser extends VerifiedTenantUser = Ver
   // 2. OFFICIAL META WHATSAPP CLOUD API WEBHOOKS
   // =========================================================================
 
-  app.get('/api/webhooks/whatsapp', (req: Request, res: Response) => {
+  app.get('/api/webhooks/whatsapp', async (req: Request, res: Response) => {
+    if (deps.checkWebhookRateLimit && !(await deps.checkWebhookRateLimit(req, res, 'webhook_whatsapp'))) {
+      return;
+    }
     const { verifyToken } = getWaEnv();
     const mode = String(req.query['hub.mode'] || '');
     const token = String(req.query['hub.verify_token'] || '');
@@ -1105,10 +1118,20 @@ export function registerOmnichannelRoutes<TUser extends VerifiedTenantUser = Ver
     if (mode === 'subscribe' && timingSafeEquals(token, verifyToken)) {
       return res.status(200).type('text/plain').send(challenge);
     }
+    if (deps.logSecurityEvent) {
+      await deps.logSecurityEvent({
+        eventType: 'unauthorized_request',
+        req,
+        metadata: { reason: 'invalid_whatsapp_verify_token' },
+      });
+    }
     return res.status(403).json({ ok: false, error: 'Invalid webhook verification token.' });
   });
 
   app.post('/api/webhooks/whatsapp', async (req: Request, res: Response) => {
+    if (deps.checkWebhookRateLimit && !(await deps.checkWebhookRateLimit(req, res, 'webhook_whatsapp'))) {
+      return;
+    }
     const waEnv = getWaEnv();
     const rawBody = (req as Request & { rawBody?: Buffer }).rawBody;
     const sigHeader = req.header('x-hub-signature-256');
@@ -1122,6 +1145,13 @@ export function registerOmnichannelRoutes<TUser extends VerifiedTenantUser = Ver
 
     const payloadBytes = rawBody ?? Buffer.from(JSON.stringify(req.body || {}), 'utf8');
     if (!verifyWhatsAppSignature(payloadBytes, sigHeader, waEnv.appSecret)) {
+      if (deps.logSecurityEvent) {
+        await deps.logSecurityEvent({
+          eventType: 'unauthorized_request',
+          req,
+          metadata: { reason: 'invalid_whatsapp_webhook_signature' },
+        });
+      }
       return res.status(401).json({ ok: false, error: 'Invalid X-Hub-Signature-256.' });
     }
 

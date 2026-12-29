@@ -11,6 +11,7 @@ import {
   createInitialUdhaarEntries,
   createInitialVendors,
 } from '../data/initialData';
+import { parseStoredFeatureFlags, type TenantFeatureFlags } from './featureFlags';
 import type {
   AiAssistantAttachmentPayload,
   AiAssistantHistoryTurn,
@@ -47,7 +48,7 @@ import type {
   UdhaarEntry,
   Vendor,
 } from '../types';
-import { resolveApiUrl } from './apiOrigin';
+import { getConfiguredApiOrigin, isLoopbackDesktopOrigin, resolveApiUrl } from './apiOrigin';
 import { deterministicDemoUuid, generateUuid } from './idUtils';
 import {
   idbGetItem,
@@ -71,6 +72,21 @@ import {
 } from './pinSecurity';
 import type { RoleAction } from './rbac';
 import {
+  buildDemoSubscription,
+  buildDemoUser,
+  clearPersistedDemoSession,
+  DEMO_OFFLINE_QUEUE_KEY,
+  DEMO_PRODUCTS_CACHE_KEY,
+  DEMO_SHOP_NAME,
+  DEMO_USER_ID,
+  DEMO_WORKSPACE_KEY,
+  isDemoContext,
+  isDemoModeActive,
+  isDemoUserId,
+  persistDemoSession,
+  setDemoModeActive,
+} from './demoMode';
+import {
   getStaffSessionHeaderToken,
   isSupabaseConfigured,
   setStaffSessionHeaderToken,
@@ -84,6 +100,7 @@ import {
 } from './unitUtils';
 
 async function getSupabaseAccessToken(forceRefresh = false): Promise<string | null> {
+  if (isDemoModeActive()) return null;
   if (!isSupabaseConfigured || !supabase) return null;
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
     return null;
@@ -133,9 +150,13 @@ export async function fetchEmployeesWithSchemaFallback(
   error: { code?: string; message: string } | null;
   supportsPinHashColumn: boolean;
 }> {
+  // Never request pin_hash or pin_code directly from client PostgREST queries.
+  // Safe PIN metadata (has_pin, pin_state) is exposed via column-level grants and triggers.
   let query = client
     .from('employees')
-    .select('id, user_id, name, phone, role, is_active, created_at, pin_hash, pin_code')
+    .select(
+      'id, user_id, name, phone, role, is_active, created_at, branch_id, shift_assignment, custom_permissions, has_pin, pin_state'
+    )
     .eq('user_id', userId)
     .order('created_at', { ascending: true });
   if (options?.activeOnly) query = query.eq('is_active', true);
@@ -155,7 +176,7 @@ export async function fetchEmployeesWithSchemaFallback(
 
   let legacyQuery = client
     .from('employees')
-    .select('id, user_id, name, phone, role, is_active, created_at, pin_code')
+    .select('id, user_id, name, phone, role, is_active, created_at')
     .eq('user_id', userId)
     .order('created_at', { ascending: true });
   if (options?.activeOnly) legacyQuery = legacyQuery.eq('is_active', true);
@@ -179,6 +200,7 @@ export async function fetchBootstrapStatusFromServer(): Promise<{
   employees?: Employee[];
   error?: string;
 } | null> {
+  if (isDemoModeActive()) return null;
   const accessToken = await getSupabaseAccessToken();
   if (!accessToken || typeof fetch !== 'function') {
     return null;
@@ -245,7 +267,7 @@ export async function fetchBootstrapStatusFromServer(): Promise<{
 }
 
 export async function checkIsSuperAdmin(userId: string): Promise<boolean> {
-  if (!userId || !isSupabaseConfigured || !supabase) {
+  if (!userId || !isSupabaseConfigured || !supabase || isDemoContext(userId)) {
     return false;
   }
 
@@ -316,8 +338,11 @@ export async function checkIsSuperAdmin(userId: string): Promise<boolean> {
 
 export async function authorizeServerAction(
   action: RoleAction,
-  customPermissions?: string[]
+  _customPermissions?: string[]
 ): Promise<string | null> {
+  if (isDemoModeActive()) {
+    return null;
+  }
   const accessToken = await getSupabaseAccessToken();
   if (!accessToken || typeof fetch !== 'function') {
     return null;
@@ -331,10 +356,11 @@ export async function authorizeServerAction(
     if (staffToken) {
       headers['x-staff-session'] = staffToken;
     }
+    // Never transmit client-supplied customPermissions to server authorization endpoints.
     const resp = await fetch(resolveApiUrl('/api/rbac/authorize'), {
       method: 'POST',
       headers,
-      body: JSON.stringify({ action, customPermissions }),
+      body: JSON.stringify({ action }),
     });
     if (resp.status === 404 || resp.status >= 500 || !isJsonApiResponse(resp)) {
       return null;
@@ -477,10 +503,16 @@ export interface AuthRuntimeOverrides {
 }
 
 function userDataKey(userId: string): string {
+  if (isDemoUserId(userId)) {
+    return DEMO_WORKSPACE_KEY;
+  }
   return `khaas_pos_workspace_${userId}_v1`;
 }
 
 function offlineProductsCacheKey(userId: string): string {
+  if (isDemoUserId(userId)) {
+    return DEMO_PRODUCTS_CACHE_KEY;
+  }
   return `netra_offline_products_${userId}_v1`;
 }
 
@@ -538,11 +570,12 @@ export function isAuthNetworkError(err: unknown): boolean {
 }
 
 let hydratedOfflineQueueCache: OfflineQueuedSale[] | null = null;
+let hydratedDemoQueueCache: OfflineQueuedSale[] | null = null;
 const hydratedWorkspacesCache = new Map<string, ShopkeeperWorkspaceData>();
 
-function readLocalStorageQueue(): OfflineQueuedSale[] {
+function readLocalStorageQueue(key: string = OFFLINE_QUEUE_KEY): OfflineQueuedSale[] {
   try {
-    const raw = globalThis.localStorage?.getItem(OFFLINE_QUEUE_KEY);
+    const raw = globalThis.localStorage?.getItem(key);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     return Array.isArray(parsed) ? (parsed as OfflineQueuedSale[]) : [];
@@ -573,7 +606,17 @@ function dedupeOfflineQueue(items: OfflineQueuedSale[]): OfflineQueuedSale[] {
 export async function getOfflineQueueAsync(
   userId?: string
 ): Promise<OfflineQueuedSale[]> {
-  const lsQueue = readLocalStorageQueue();
+  if (isDemoContext(userId)) {
+    const demoLs = readLocalStorageQueue(DEMO_OFFLINE_QUEUE_KEY);
+    const demoIdb = await idbGetItemDetailed<OfflineQueuedSale[]>(DEMO_OFFLINE_QUEUE_KEY);
+    const resolved = dedupeOfflineQueue(
+      Array.isArray(demoIdb.value) && !demoIdb.fromFallback ? demoIdb.value : demoLs
+    );
+    hydratedDemoQueueCache = resolved;
+    return userId ? resolved.filter((item) => item.userId === userId) : resolved;
+  }
+
+  const lsQueue = readLocalStorageQueue(OFFLINE_QUEUE_KEY);
   const idbRes = await idbGetItemDetailed<OfflineQueuedSale[]>(OFFLINE_QUEUE_KEY);
   const migrated = await idbGetItem<boolean>(IDB_QUEUE_MIGRATED_KEY);
 
@@ -607,13 +650,41 @@ export async function getOfflineQueueAsync(
 }
 
 export async function saveOfflineQueueAsync(
-  queue: OfflineQueuedSale[]
+  queue: OfflineQueuedSale[],
+  userId?: string
 ): Promise<{
   ok: boolean;
   backend: 'indexeddb' | 'localstorage_fallback' | 'none';
   error?: string;
 }> {
   const cleanQueue = dedupeOfflineQueue(queue);
+  const targetDemo =
+    isDemoContext(userId) ||
+    (cleanQueue.length > 0 && cleanQueue.every((q) => isDemoUserId(q.userId)));
+
+  if (targetDemo) {
+    hydratedDemoQueueCache = cleanQueue;
+    let lsOk = false;
+    try {
+      if (globalThis.localStorage) {
+        globalThis.localStorage.setItem(DEMO_OFFLINE_QUEUE_KEY, JSON.stringify(cleanQueue));
+        lsOk = true;
+      }
+    } catch {
+      // ignore quota error
+    }
+    const idbRes = await idbSetItemDetailed(DEMO_OFFLINE_QUEUE_KEY, cleanQueue);
+    if (idbRes.ok) return idbRes;
+    if (lsOk) {
+      return { ok: true, backend: 'localstorage_fallback', error: idbRes.error };
+    }
+    return {
+      ok: false,
+      backend: 'none',
+      error: idbRes.error || 'Unable to persist demo queue locally.',
+    };
+  }
+
   hydratedOfflineQueueCache = cleanQueue;
 
   let lsOk = false;
@@ -646,6 +717,13 @@ export async function enqueueOfflineSaleAsync(item: OfflineQueuedSale): Promise<
   persisted: boolean;
   error?: string;
 }> {
+  if (isDemoContext(item.userId)) {
+    const current = await getOfflineQueueAsync(DEMO_USER_ID);
+    return {
+      queue: current,
+      persisted: true,
+    };
+  }
   const current = await getOfflineQueueAsync();
   const isDuplicate = current.some(
     (q) =>
@@ -670,7 +748,17 @@ export async function enqueueOfflineSaleAsync(item: OfflineQueuedSale): Promise<
 }
 
 export function getOfflineQueue(userId?: string): OfflineQueuedSale[] {
-  const lsQueue = readLocalStorageQueue();
+  if (isDemoContext(userId)) {
+    const demoLs = readLocalStorageQueue(DEMO_OFFLINE_QUEUE_KEY);
+    const source =
+      isIndexedDbAvailable() && hydratedDemoQueueCache !== null
+        ? hydratedDemoQueueCache
+        : demoLs.length > 0
+        ? demoLs
+        : hydratedDemoQueueCache ?? [];
+    return userId ? source.filter((item) => item.userId === userId) : source;
+  }
+  const lsQueue = readLocalStorageQueue(OFFLINE_QUEUE_KEY);
   const source =
     isIndexedDbAvailable() && hydratedOfflineQueueCache !== null
       ? hydratedOfflineQueueCache
@@ -680,8 +768,21 @@ export function getOfflineQueue(userId?: string): OfflineQueuedSale[] {
   return userId ? source.filter((item) => item.userId === userId) : source;
 }
 
-function saveOfflineQueue(queue: OfflineQueuedSale[]): void {
+function saveOfflineQueue(queue: OfflineQueuedSale[], userId?: string): void {
   const cleanQueue = dedupeOfflineQueue(queue);
+  const targetDemo =
+    isDemoContext(userId) ||
+    (cleanQueue.length > 0 && cleanQueue.every((q) => isDemoUserId(q.userId)));
+  if (targetDemo) {
+    hydratedDemoQueueCache = cleanQueue;
+    try {
+      globalThis.localStorage?.setItem(DEMO_OFFLINE_QUEUE_KEY, JSON.stringify(cleanQueue));
+    } catch {
+      // ignore storage quota errors
+    }
+    void idbSetItemDetailed(DEMO_OFFLINE_QUEUE_KEY, cleanQueue);
+    return;
+  }
   hydratedOfflineQueueCache = cleanQueue;
   try {
     globalThis.localStorage?.setItem(OFFLINE_QUEUE_KEY, JSON.stringify(cleanQueue));
@@ -694,6 +795,9 @@ function saveOfflineQueue(queue: OfflineQueuedSale[]): void {
 }
 
 export function enqueueOfflineSale(item: OfflineQueuedSale): OfflineQueuedSale[] {
+  if (isDemoContext(item.userId)) {
+    return getOfflineQueue(DEMO_USER_ID);
+  }
   const current = getOfflineQueue();
   const isDuplicate = current.some(
     (q) =>
@@ -1410,6 +1514,62 @@ export async function getActiveShopkeeper(): Promise<ShopkeeperUser | null> {
   return resolveActiveShopkeeper();
 }
 
+export function formatAuthRequestError(err: unknown, fallback: string): string {
+  const obj =
+    err && typeof err === 'object'
+      ? (err as { name?: unknown; message?: unknown; status?: unknown })
+      : null;
+  const name = typeof obj?.name === 'string' ? obj.name : '';
+  const rawMessage =
+    typeof err === 'string'
+      ? err.trim()
+      : typeof obj?.message === 'string'
+        ? obj.message.trim()
+        : '';
+  const lower = rawMessage.toLowerCase();
+  const status =
+    typeof obj?.status === 'number' && Number.isFinite(obj.status)
+      ? obj.status
+      : undefined;
+
+  if (
+    name === 'AbortError' ||
+    status === 408 ||
+    lower.includes('timed out') ||
+    lower.includes('timeout') ||
+    lower.includes('aborted')
+  ) {
+    return 'Authentication request timed out. Please try again.';
+  }
+
+  if (status !== undefined && status >= 500 && status <= 599) {
+    return `Authentication server error (HTTP ${status}). Please try again shortly.`;
+  }
+
+  if (
+    lower.includes('502 bad gateway') ||
+    lower.includes('503 service unavailable') ||
+    lower.includes('504 gateway timeout') ||
+    lower.includes('internal server error')
+  ) {
+    return 'Authentication server error. Please try again shortly.';
+  }
+
+  if (
+    name === 'AuthRetryableFetchError' ||
+    status === 0 ||
+    isNetworkLossError(rawMessage)
+  ) {
+    return 'Cannot reach the authentication server. Your internet may be working, but the authentication service is unreachable or misconfigured (for example, a paused project, DNS failure, or blocked request). Please try again later or contact support.';
+  }
+
+  if (status === 429) {
+    return rawMessage || 'Too many attempts. Please wait a moment and try again.';
+  }
+
+  return rawMessage || fallback;
+}
+
 export async function signInShopkeeperWithRuntime(
   email: string,
   password: string,
@@ -1435,6 +1595,86 @@ export async function signInShopkeeperWithRuntime(
         'Internet connection is required for sign-in. Offline mode only works for an already signed-in store.'
       );
     }
+
+    // Prefer hardened server /api/auth/login for rate limiting, lockout & non-enumeration
+    // when running against the live app (skip when unit tests inject a mock supabaseAuth client).
+    if (!overrides?.supabaseAuth && typeof fetch === 'function') {
+      const allowDesktopDirectFallback =
+        isLoopbackDesktopOrigin() && !getConfiguredApiOrigin();
+      let authoritativeError: Error | null = null;
+      let shouldFallbackToDirectAuth = false;
+
+      try {
+        const loginResp = await fetch(resolveApiUrl('/api/auth/login'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-requested-with': 'smartbitz-pos' },
+          body: JSON.stringify({ email: normalizedEmail, password }),
+        });
+
+        if (loginResp.ok) {
+          const payload = (await loginResp.json().catch(() => ({}))) as {
+            ok?: boolean;
+            user?: { id: string; email?: string; shopName?: string };
+            session?: SupabaseAuthSessionLike | null;
+          };
+          if (payload.ok && payload.user && payload.session?.access_token) {
+            if (typeof (authClient as { setSession?: unknown }).setSession === 'function') {
+              try {
+                await (
+                  authClient as unknown as {
+                    setSession: (s: { access_token: string; refresh_token: string }) => Promise<unknown>;
+                  }
+                ).setSession({
+                  access_token: payload.session.access_token,
+                  refresh_token: payload.session.refresh_token || '',
+                });
+              } catch {
+                // ignore setSession sync failure and proceed with verified session context
+              }
+            }
+            const signedUser: ShopkeeperUser = {
+              id: payload.user.id,
+              email: payload.user.email ?? normalizedEmail,
+              shopName: payload.user.shopName || 'Khaas Retail',
+            };
+            await saveOfflineAuthContext(signedUser, payload.session, now);
+            return signedUser;
+          }
+          authoritativeError = new Error('Authentication server returned an invalid sign-in response.');
+        } else if (loginResp.status === 404 && allowDesktopDirectFallback) {
+          shouldFallbackToDirectAuth = true;
+        } else {
+          // Treat 400, 401, 403, 429, 500, 502, 503 (and web 404) as authoritative so
+          // server lockouts, CSRF checks, and rate limits can never be bypassed.
+          const errPayload = (await loginResp.json().catch(() => ({}))) as { error?: string };
+          const fallbackMsg =
+            loginResp.status === 429
+              ? 'Too many failed sign-in attempts. Please wait and try again.'
+              : loginResp.status === 403
+              ? 'Sign-in request was blocked by security policy.'
+              : loginResp.status >= 500 || loginResp.status === 404
+              ? 'Authentication service is temporarily unavailable. Please try again shortly.'
+              : 'Invalid email or password.';
+          authoritativeError = new Error(errPayload.error || fallbackMsg);
+        }
+      } catch (err) {
+        if (err instanceof Error && allowDesktopDirectFallback) {
+          shouldFallbackToDirectAuth = true;
+        } else {
+          authoritativeError = new Error(
+            'Unable to reach authentication server. Check your connection and try again.'
+          );
+        }
+      }
+
+      if (authoritativeError) {
+        throw authoritativeError;
+      }
+      if (!shouldFallbackToDirectAuth) {
+        throw new Error('Authentication service is temporarily unavailable. Please try again shortly.');
+      }
+    }
+
     let data: {
       user: {
         id: string;
@@ -1452,20 +1692,10 @@ export async function signInShopkeeperWithRuntime(
       data = res.data;
       error = res.error;
     } catch (err) {
-      if (isAuthNetworkError(err)) {
-        throw new Error(
-          'Internet connection is required to sign in. Please check your connection and try again.'
-        );
-      }
-      throw err;
+      throw new Error(formatAuthRequestError(err, 'Invalid email or password.'));
     }
     if (error) {
-      if (isAuthNetworkError(error)) {
-        throw new Error(
-          'Internet connection is required to sign in. Please check your connection and try again.'
-        );
-      }
-      throw new Error(error.message || 'Invalid email or password.');
+      throw new Error(formatAuthRequestError(error, 'Invalid email or password.'));
     }
     if (!data?.user) {
       throw new Error('Invalid email or password.');
@@ -1534,15 +1764,30 @@ export async function signUpShopkeeperWithRuntime(
         'Internet connection is required to create a new store account.'
       );
     }
-    const { data, error } = await authClient.signUp({
-      email: normalizedEmail,
-      password,
-      options: {
-        data: { shop_name: cleanShop },
-      },
-    });
+    let data: {
+      user: {
+        id: string;
+        email?: string | null;
+        user_metadata?: Record<string, unknown>;
+      } | null;
+      session: SupabaseAuthSessionLike | null;
+    };
+    let error: { message?: string; status?: number; name?: string } | null = null;
+    try {
+      const res = await authClient.signUp({
+        email: normalizedEmail,
+        password,
+        options: {
+          data: { shop_name: cleanShop },
+        },
+      });
+      data = res.data;
+      error = res.error;
+    } catch (err) {
+      throw new Error(formatAuthRequestError(err, 'Account creation failed.'));
+    }
     if (error) {
-      throw new Error(error.message || 'Account creation failed.');
+      throw new Error(formatAuthRequestError(error, 'Account creation failed.'));
     }
     if (!data.user) {
       throw new Error('Account creation failed. Please try again.');
@@ -1639,6 +1884,97 @@ export async function signOutShopkeeperWithRuntime(
 
 export async function signOutShopkeeper(): Promise<void> {
   return signOutShopkeeperWithRuntime();
+}
+
+export function enterDemoSession(shopName: string = DEMO_SHOP_NAME): ShopkeeperUser {
+  const demoUser = buildDemoUser(shopName);
+  setDemoModeActive(true);
+  setStaffSessionHeaderToken(null);
+  persistDemoSession(demoUser);
+  return demoUser;
+}
+
+export function exitDemoSession(): void {
+  clearPersistedDemoSession();
+  hydratedWorkspacesCache.delete(DEMO_USER_ID);
+  hydratedDemoQueueCache = null;
+  setStaffSessionHeaderToken(null);
+  setDemoModeActive(false);
+}
+
+export async function requestPasswordReset(email: string): Promise<{ ok: boolean; message: string }> {
+  if (isDemoModeActive()) {
+    return {
+      ok: false,
+      message: 'Password reset is disabled in Demo Mode.',
+    };
+  }
+  const normalizedEmail = email.trim().toLowerCase();
+  const safeGenericMessage =
+    'If an account exists for this email, a password reset link has been sent.';
+  if (!normalizedEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail)) {
+    return { ok: true, message: safeGenericMessage };
+  }
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    throw new Error('Internet connection is required to request a password reset.');
+  }
+  const redirectTo =
+    typeof window !== 'undefined' && window.location?.origin ? window.location.origin : undefined;
+
+  try {
+    const resp = await fetch(resolveApiUrl('/api/auth/forgot-password'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-requested-with': 'smartbitz-pos' },
+      body: JSON.stringify({ email: normalizedEmail, redirectTo }),
+    });
+    if (resp.status === 429) {
+      const errBody = (await resp.json().catch(() => ({}))) as { error?: string };
+      throw new Error(errBody.error || 'Too many reset requests. Please wait and try again.');
+    }
+    if (resp.ok) {
+      const body = (await resp.json().catch(() => ({}))) as { message?: string };
+      return { ok: true, message: body.message || safeGenericMessage };
+    }
+  } catch (err) {
+    if (err instanceof Error && /Too many/i.test(err.message)) {
+      throw err;
+    }
+  }
+
+  // Fallback directly to Supabase password reset if backend endpoint is unreachable
+  if (isSupabaseConfigured && supabase) {
+    try {
+      await supabase.auth.resetPasswordForEmail(
+        normalizedEmail,
+        redirectTo ? { redirectTo } : undefined
+      );
+    } catch {
+      // Never disclose whether account exists
+    }
+  }
+  return { ok: true, message: safeGenericMessage };
+}
+
+export async function revokeStaffSessionOnServer(tokenOverride?: string | null): Promise<void> {
+  if (isDemoModeActive()) return;
+  const token = (tokenOverride ?? getStaffSessionHeaderToken() ?? '').trim();
+  if (!token || !isSupabaseConfigured || !supabase) return;
+  try {
+    const { data } = await supabase.auth.getSession();
+    const accessToken = data.session?.access_token;
+    if (!accessToken) return;
+    await fetch(resolveApiUrl('/api/staff/logout'), {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${accessToken}`,
+        'x-staff-session': token,
+        'x-requested-with': 'smartbitz-pos',
+      },
+    });
+  } catch {
+    // Non-blocking: local session state is still cleared even when offline
+  }
 }
 
 // ---------- Data Sync API ----------
@@ -1849,7 +2185,7 @@ export async function uploadProductImage(
   userId: string,
   file: File
 ): Promise<string> {
-  if (isSupabaseConfigured && supabase) {
+  if (isSupabaseConfigured && supabase && !isDemoContext(userId)) {
     const ext = file.name.split('.').pop()?.toLowerCase() || 'jpg';
     const safeName = file.name
       .replace(/\.[^/.]+$/, '')
@@ -1903,6 +2239,10 @@ function mapOrderFromRow(row: Record<string, unknown>): OrderRecord {
     shiftId: typeof row.shift_id === 'string' && row.shift_id ? row.shift_id : undefined,
     customerId: row.customer_id ? String(row.customer_id) : undefined,
     customerName: String(row.customer_name ?? ''),
+    customerPhone:
+      typeof row.customer_phone === 'string' && row.customer_phone.trim()
+        ? row.customer_phone.trim()
+        : undefined,
     udhaarCustomerId: row.udhaar_customer_id
       ? String(row.udhaar_customer_id)
       : undefined,
@@ -2188,6 +2528,7 @@ export function mapOrderToRow(
     cancellation_reason: toNonNullOrderText(order.cancellationReason, ''),
     cancelled_by: toNonNullOrderText(order.cancelledBy, ''),
     cancelled_at: toNullableOrderText(order.cancelledAt),
+    customer_phone: toNonNullOrderText(order.customerPhone, ''),
   };
 }
 
@@ -2460,18 +2801,29 @@ function mapCustomerToRow(
 export function mapEmployeeFromRow(row: Record<string, unknown>): Employee {
   const rawPinCode = typeof row.pin_code === 'string' ? row.pin_code.trim() : '';
   const rawPinHash = typeof row.pin_hash === 'string' ? row.pin_hash.trim() : '';
+  const hasExplicitPinFlag = typeof row.has_pin === 'boolean';
+  const rawPinState = typeof row.pin_state === 'string' ? row.pin_state.trim() : '';
   const rawRole = String(row.role ?? '').trim().toLowerCase();
   const role: Employee['role'] =
     rawRole === 'admin' || rawRole === 'manager' || rawRole === 'cashier'
       ? rawRole
       : 'cashier';
-  const pinState = classifyEmployeePin({ pinHash: rawPinHash, pinCode: rawPinCode });
+
+  const pinState: Employee['pinState'] =
+    rawPinState === 'hashed' ||
+    rawPinState === 'demo_fixture' ||
+    rawPinState === 'legacy_4digit' ||
+    rawPinState === 'unconfigured'
+      ? rawPinState
+      : classifyEmployeePin({ pinHash: rawPinHash, pinCode: rawPinCode });
   const isDemoFixturePin = pinState === 'demo_fixture';
-  const hasPin =
-    !isDemoFixturePin &&
-    (isStoredPinHash(rawPinHash) ||
-      isStoredPinHash(rawPinCode) ||
-      isValidPinFormat(rawPinCode));
+  const hasPin = hasExplicitPinFlag
+    ? Boolean(row.has_pin) && !isDemoFixturePin
+    : !isDemoFixturePin &&
+      (isStoredPinHash(rawPinHash) ||
+        isStoredPinHash(rawPinCode) ||
+        isValidPinFormat(rawPinCode));
+
   return {
     id: String(row.id),
     name: String(row.name),
@@ -2762,6 +3114,13 @@ function mapSubscriptionFromRow(row: Record<string, unknown>): SubscriptionRecor
     paymentHistory: Array.isArray(row.payment_history)
       ? (row.payment_history as SubscriptionRecord['paymentHistory'])
       : [],
+    featureFlags: parseStoredFeatureFlags(row.feature_flags),
+    aiDailyLimit:
+      row.ai_daily_limit === null || row.ai_daily_limit === undefined
+        ? null
+        : Number.isFinite(Number(row.ai_daily_limit))
+        ? Number(row.ai_daily_limit)
+        : null,
     createdAt: String(row.created_at ?? new Date().toISOString()),
     updatedAt: row.updated_at ? String(row.updated_at) : undefined,
   };
@@ -2902,7 +3261,7 @@ export async function fetchWorkspaceData(
     }
   };
 
-  if (isSupabaseConfigured && supabase && !browserOffline) {
+  if (isSupabaseConfigured && supabase && !isDemoContext(userId) && !browserOffline) {
     let resolvedCloudEmployees: Employee[] | null = null;
     let resolvedEmployeesSource:
       | 'supabase_direct'
@@ -3263,7 +3622,7 @@ export async function upsertProductRecord(
     : [product, ...ws.products];
   saveLocalWorkspace(userId, ws);
 
-  if (isSupabaseConfigured && supabase) {
+  if (isSupabaseConfigured && supabase && !isDemoContext(userId)) {
     const authErr = await authorizeServerAction('inventory.write');
     if (authErr) return authErr;
     const res = await upsertProductsCompat(userId, [product]);
@@ -3280,7 +3639,7 @@ export async function deleteProductRecord(
   ws.products = ws.products.filter((p) => p.id !== productId);
   saveLocalWorkspace(userId, ws);
 
-  if (isSupabaseConfigured && supabase) {
+  if (isSupabaseConfigured && supabase && !isDemoContext(userId)) {
     const { error } = await supabase
       .from('products')
       .delete()
@@ -3318,6 +3677,9 @@ export async function pushOrderBundleToSupabase(
     return { error: validationError, networkFailure: false };
   }
 
+  if (isDemoContext(userId)) {
+    return { error: null, networkFailure: false };
+  }
   const client = clientOverride ?? supabase;
   if ((!isSupabaseConfigured && !clientOverride) || !client) {
     return { error: null, networkFailure: false };
@@ -3537,6 +3899,15 @@ export async function insertOrderRecordWithRuntime(
   }
   const wsSaveRes = await saveLocalWorkspaceAsync(userId, ws);
 
+  if (isDemoContext(userId)) {
+    return {
+      syncError: null,
+      queuedOffline: false,
+      persistedLocally: wsSaveRes.ok,
+      persistenceError: wsSaveRes.ok ? undefined : wsSaveRes.error,
+    };
+  }
+
   const browserOffline = overrides?.isOffline
     ? overrides.isOffline()
     : typeof navigator !== 'undefined' && navigator.onLine === false;
@@ -3667,10 +4038,11 @@ export async function updateOrderReturnRecordWithRuntime(
   }
   saveLocalWorkspace(userId, ws);
 
-  const useSupabase =
-    overrides?.isSupabaseConfigured !== undefined
-      ? overrides.isSupabaseConfigured
-      : isSupabaseConfigured;
+  const useSupabase = isDemoContext(userId)
+    ? false
+    : overrides?.isSupabaseConfigured !== undefined
+    ? overrides.isSupabaseConfigured
+    : isSupabaseConfigured;
 
   if (useSupabase && (overrides?.upsertOrderRow || supabase)) {
     const deltasPayload = (restockDeltas ?? [])
@@ -3887,6 +4259,16 @@ export async function syncOfflineQueueWithRuntime(
       };
     }
 
+    if (isDemoContext(userId)) {
+      return {
+        syncedCount: 0,
+        remainingCount: 0,
+        syncError: null,
+        offlineStill: false,
+        events,
+      };
+    }
+
     const useSupabase =
       overrides?.isSupabaseConfigured !== undefined
         ? overrides.isSupabaseConfigured
@@ -4053,7 +4435,7 @@ export async function insertUdhaarCustomerRecord(
   }
   saveLocalWorkspace(userId, ws);
 
-  if (isSupabaseConfigured && supabase) {
+  if (isSupabaseConfigured && supabase && !isDemoContext(userId)) {
     const firstCustErr = await supabase
       .from('udhaar_customers')
       .upsert(mapUdhaarCustomerToRow(customer, userId, true));
@@ -4095,7 +4477,7 @@ export async function updateUdhaarCustomerRecord(
   );
   saveLocalWorkspace(userId, ws);
 
-  if (isSupabaseConfigured && supabase) {
+  if (isSupabaseConfigured && supabase && !isDemoContext(userId)) {
     const { error } = await supabase
       .from('udhaar_customers')
       .upsert(mapUdhaarCustomerToRow(customer, userId, true));
@@ -4121,7 +4503,7 @@ export async function insertUdhaarEntryRecord(
   ws.udhaarEntries = [...ws.udhaarEntries, entry];
   saveLocalWorkspace(userId, ws);
 
-  if (isSupabaseConfigured && supabase) {
+  if (isSupabaseConfigured && supabase && !isDemoContext(userId)) {
     const { error } = await supabase.from('udhaar_entries').insert({
       id: entry.id,
       user_id: userId,
@@ -4150,7 +4532,7 @@ export async function upsertVendorRecord(
     : [vendor, ...ws.vendors];
   saveLocalWorkspace(userId, ws);
 
-  if (isSupabaseConfigured && supabase) {
+  if (isSupabaseConfigured && supabase && !isDemoContext(userId)) {
     const { error } = await supabase
       .from('vendors')
       .upsert(mapVendorToRow(vendor, userId));
@@ -4376,7 +4758,7 @@ export async function insertPurchaseRecord(
   );
   saveLocalWorkspace(userId, ws);
 
-  if (isSupabaseConfigured && supabase) {
+  if (isSupabaseConfigured && supabase && !isDemoContext(userId)) {
     let purRes = await insertPurchasesCompat(userId, [purchase]);
     if (
       purRes.error &&
@@ -4434,7 +4816,7 @@ export async function insertInventoryAdjustmentRecord(
   );
   saveLocalWorkspace(userId, ws);
 
-  if (isSupabaseConfigured && supabase) {
+  if (isSupabaseConfigured && supabase && !isDemoContext(userId)) {
     const adjRes = await insertAdjustmentsCompat(userId, [adjustment]);
     if (adjRes.error) return adjRes.error.message;
 
@@ -4458,7 +4840,7 @@ export async function upsertCustomerRecord(
     : [customer, ...ws.customers];
   saveLocalWorkspace(userId, ws);
 
-  if (isSupabaseConfigured && supabase) {
+  if (isSupabaseConfigured && supabase && !isDemoContext(userId)) {
     const { error } = await supabase
       .from('customers')
       .upsert(mapCustomerToRow(customer, userId, true));
@@ -4484,7 +4866,7 @@ export async function deleteCustomerRecord(
   ws.customers = ws.customers.filter((c) => c.id !== customerId);
   saveLocalWorkspace(userId, ws);
 
-  if (isSupabaseConfigured && supabase) {
+  if (isSupabaseConfigured && supabase && !isDemoContext(userId)) {
     const authErr = await authorizeServerAction('customers.delete');
     if (authErr) return authErr;
     const { error } = await supabase
@@ -4546,7 +4928,7 @@ export async function verifyStaffPinRecord(
   const browserOffline =
     typeof navigator !== 'undefined' && navigator.onLine === false;
 
-  if (isSupabaseConfigured && supabase && !browserOffline) {
+  if (isSupabaseConfigured && supabase && !isDemoContext(userId) && !browserOffline) {
     const accessToken = await getSupabaseAccessToken();
     if (accessToken && typeof fetch === 'function') {
       try {
@@ -4582,42 +4964,12 @@ export async function verifyStaffPinRecord(
         p_employee_id: targetEmployeeId ?? null,
       });
       if (error && /PGRST202|Could not find the function/i.test(error.message)) {
-        const empLookup = await fetchEmployeesWithSchemaFallback(supabase, userId, {
-          employeeId: targetEmployeeId,
-          activeOnly: true,
-        });
-        if (empLookup.error && isNetworkLossError(empLookup.error.message)) {
-          fellBackToOfflineDueToNetwork = true;
-        } else {
-          for (const row of empLookup.data ?? []) {
-            const storedHash = typeof row.pin_hash === 'string' ? row.pin_hash.trim() : '';
-            const storedPinCode = typeof row.pin_code === 'string' ? row.pin_code.trim() : '';
-            const hashCandidate = storedHash.startsWith('pbkdf2_sha256$')
-              ? storedHash
-              : storedPinCode.startsWith('pbkdf2_sha256$')
-              ? storedPinCode
-              : '';
-            const matched = hashCandidate
-              ? await verifyPinHashAsync(cleanPin, hashCandidate)
-              : isValidPinFormat(storedPinCode) && storedPinCode === cleanPin;
-            if (matched) {
-              const token = `sbz_local_${String(row.role)}_${Date.now()}_${Math.random()
-                .toString(36)
-                .slice(2, 10)}`;
-              const expiresAt = new Date(Date.now() + 12 * 60 * 60 * 1000).toISOString();
-              setStaffSessionHeaderToken(token);
-              await cacheVerifiedEmployeePinHash(userId, String(row.id), cleanPin);
-              return {
-                ok: true,
-                token,
-                employeeId: String(row.id),
-                role: row.role as Employee['role'],
-                expiresAt,
-              };
-            }
-          }
-          return { ok: false, error: 'Invalid or inactive staff PIN.' };
-        }
+        // Never fall back to reading pin_hash/pin_code directly from client PostgREST.
+        return {
+          ok: false,
+          error:
+            'Server-side Staff PIN verification is unavailable. Please deploy /api/staff/verify-pin or apply the verify_staff_pin database migration.',
+        };
       } else if (error) {
         if (isNetworkLossError(error.message)) {
           fellBackToOfflineDueToNetwork = true;
@@ -4705,7 +5057,7 @@ export async function setupInitialAdminRecord(
   const browserOffline =
     typeof navigator !== 'undefined' && navigator.onLine === false;
 
-  if (isSupabaseConfigured && supabase && !browserOffline) {
+  if (isSupabaseConfigured && supabase && !isDemoContext(userId) && !browserOffline) {
     const localAdminHash = await hashPinAsync(cleanPin);
     const accessToken = await getSupabaseAccessToken();
     if (accessToken && typeof fetch === 'function') {
@@ -4975,7 +5327,7 @@ export async function saveEmployeeRecord(
     createdAt: existing?.createdAt ?? input.createdAt,
   };
 
-  if (isSupabaseConfigured && supabase) {
+  if (isSupabaseConfigured && supabase && !isDemoContext(userId)) {
     const accessToken = await getSupabaseAccessToken();
     const staffToken = getStaffSessionHeaderToken();
     if (accessToken && typeof fetch === 'function') {
@@ -5099,7 +5451,7 @@ export async function deleteEmployeeRecord(
     return 'Cannot remove the only active store admin.';
   }
 
-  if (isSupabaseConfigured && supabase) {
+  if (isSupabaseConfigured && supabase && !isDemoContext(userId)) {
     const accessToken = await getSupabaseAccessToken();
     const staffToken = getStaffSessionHeaderToken();
     if (accessToken && typeof fetch === 'function') {
@@ -5150,6 +5502,7 @@ export async function deleteEmployeeRecord(
 }
 
 export async function ensureOwnerStaffRlsSession(): Promise<boolean> {
+  if (isDemoModeActive()) return true;
   if (!isSupabaseConfigured || !supabase) return true;
   if (typeof navigator !== 'undefined' && navigator.onLine === false) return true;
   const accessToken = await getSupabaseAccessToken();
@@ -5186,7 +5539,7 @@ export async function upsertStoreSettingsRecord(
   ws.storeSettings = settings;
   saveLocalWorkspace(userId, ws);
 
-  if (isSupabaseConfigured && supabase) {
+  if (isSupabaseConfigured && supabase && !isDemoContext(userId)) {
     const withLock = await supabase
       .from('store_settings')
       .upsert(mapStoreSettingsToRow(settings, userId, 'staff_lock'));
@@ -5229,7 +5582,7 @@ export async function fetchLatestCustomersForPos(userId: string): Promise<{
   customers: Customer[];
   udhaarCustomers: UdhaarCustomer[];
 } | null> {
-  if (!isSupabaseConfigured || !supabase) return null;
+  if (!isSupabaseConfigured || !supabase || isDemoContext(userId)) return null;
   if (typeof navigator !== 'undefined' && navigator.onLine === false) return null;
 
   try {
@@ -5277,6 +5630,12 @@ export async function resetUserDemoWorkspace(
   const demoData = buildStarterWorkspace(userId, true, shopName);
   const browserOffline =
     typeof navigator !== 'undefined' && navigator.onLine === false;
+
+  if (isDemoContext(userId)) {
+    await saveOfflineQueueAsync([], DEMO_USER_ID);
+    await saveLocalWorkspaceAsync(DEMO_USER_ID, demoData);
+    return demoData;
+  }
 
   if (isSupabaseConfigured && supabase && !browserOffline) {
     const authErr = await authorizeServerAction('workspace.reset');
@@ -5463,7 +5822,7 @@ export async function upsertExpenseRecord(
     : [expense, ...ws.expenses];
   saveLocalWorkspace(userId, ws);
 
-  if (isSupabaseConfigured && supabase) {
+  if (isSupabaseConfigured && supabase && !isDemoContext(userId)) {
     const { error } = await supabase
       .from('expenses')
       .upsert(mapExpenseToRow(expense, userId, true));
@@ -5489,7 +5848,7 @@ export async function deleteExpenseRecord(
   ws.expenses = ws.expenses.filter((e) => e.id !== expenseId);
   saveLocalWorkspace(userId, ws);
 
-  if (isSupabaseConfigured && supabase) {
+  if (isSupabaseConfigured && supabase && !isDemoContext(userId)) {
     const { error } = await supabase
       .from('expenses')
       .delete()
@@ -5577,6 +5936,9 @@ export async function ensureUserSubscription(
   email: string,
   shopName?: string
 ): Promise<{ subscription: SubscriptionRecord; syncError: string | null }> {
+  if (isDemoContext(userId)) {
+    return { subscription: buildDemoSubscription(), syncError: null };
+  }
   const localSubs = await loadLocalSubscriptionsAsync();
   const cached = localSubs.find((s) => s.userId === userId);
   const browserOffline =
@@ -5608,24 +5970,53 @@ export async function ensureUserSubscription(
         return { subscription: mapped, syncError: null };
       }
 
-      // First-time signup/login: insert initial 30-day free trial row
-      const initial = createTrialSubscription(userId, email, shopName);
-      const { error: insErr } = await supabase.from('subscriptions').insert({
-        user_id: initial.userId,
-        email: initial.email,
-        shop_name: initial.shopName ?? '',
-        plan_name: initial.planName,
-        expires_at: initial.expiresAt,
-        is_blocked: false,
-        created_at: initial.createdAt,
-        updated_at: initial.updatedAt,
-      });
+      // First-time signup/login: provision initial 30-day Trial strictly via trusted server endpoint or DB RPC.
+      // Direct client INSERT into public.subscriptions is forbidden.
+      const accessToken = await getSupabaseAccessToken();
+      if (accessToken && typeof fetch === 'function') {
+        try {
+          const resp = await fetch(resolveApiUrl('/api/subscriptions/ensure'), {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${accessToken}`,
+            },
+          });
+          if (resp.status !== 404 && resp.status < 500 && isJsonApiResponse(resp)) {
+            const body = (await resp.json().catch(() => ({}))) as {
+              ok?: boolean;
+              subscription?: Record<string, unknown>;
+              error?: string;
+            };
+            if (resp.ok && body.subscription) {
+              const mapped = mapSubscriptionFromRow(body.subscription);
+              const nextLocal = [...localSubs.filter((s) => s.userId !== mapped.userId), mapped];
+              await saveLocalSubscriptionsAsync(nextLocal);
+              return { subscription: mapped, syncError: null };
+            }
+          }
+        } catch {
+          // Fall through to trusted SECURITY DEFINER RPC below
+        }
+      }
 
+      const rpcRes = await supabase.rpc('provision_initial_trial_subscription');
+      if (!rpcRes.error && rpcRes.data && typeof rpcRes.data === 'object') {
+        const mapped = mapSubscriptionFromRow(rpcRes.data as Record<string, unknown>);
+        const nextLocal = [...localSubs.filter((s) => s.userId !== mapped.userId), mapped];
+        await saveLocalSubscriptionsAsync(nextLocal);
+        return { subscription: mapped, syncError: null };
+      }
+
+      const initial = cached ?? createTrialSubscription(userId, email, shopName);
       const nextLocal = [...localSubs.filter((s) => s.userId !== initial.userId), initial];
       await saveLocalSubscriptionsAsync(nextLocal);
       return {
         subscription: initial,
-        syncError: insErr && !isNetworkLossError(insErr.message) ? insErr.message : null,
+        syncError:
+          rpcRes.error && !isNetworkLossError(rpcRes.error.message)
+            ? rpcRes.error.message
+            : null,
       };
     } catch (err) {
       const fallback = cached ?? createTrialSubscription(userId, email, shopName);
@@ -5650,6 +6041,13 @@ export async function fetchAllSubscriptions(): Promise<{
   auditLogs: SaasAuditLogEntry[];
   error: string | null;
 }> {
+  if (isDemoModeActive()) {
+    return {
+      subscriptions: [],
+      auditLogs: [],
+      error: 'SaaS Super Admin is disabled in Demo Mode.',
+    };
+  }
   if (isSupabaseConfigured && supabase) {
     const accessToken = await getSupabaseAccessToken();
     if (accessToken && typeof fetch === 'function') {
@@ -5783,67 +6181,68 @@ export async function adminUpdateSubscription(
     updatedAt: now.toISOString(),
   };
 
+  if (isDemoModeActive()) {
+    return {
+      updated: currentRecord,
+      error: 'Subscription management is disabled in Demo Mode.',
+    };
+  }
   if (isSupabaseConfigured && supabase) {
     const accessToken = await getSupabaseAccessToken();
-    if (accessToken && typeof fetch === 'function') {
-      try {
-        const resp = await fetch(
-          resolveApiUrl(`/api/admin/subscriptions/${encodeURIComponent(targetUserId)}`),
-          {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${accessToken}`,
-            },
-            body: JSON.stringify({
-              planName: updated.planName,
-              expiresAt: updated.expiresAt,
-              isBlocked: updated.isBlocked,
-              status: updated.status,
-              suspendedReason: updated.suspendedReason ?? '',
-              actionLabel: action,
-            }),
-          }
-        );
-        if (resp.status !== 404 && resp.status < 500) {
-          const body = (await resp.json().catch(() => ({}))) as {
-            error?: string;
-            auditLog?: Record<string, unknown>;
-          };
-          if (!resp.ok) {
-            return {
-              updated: currentRecord,
-              error: body.error || 'Forbidden: explicit super_admin role required.',
-            };
-          }
-          const localSubs = loadLocalSubscriptions();
-          const nextLocal = localSubs.some((s) => s.userId === updated.userId)
-            ? localSubs.map((s) => (s.userId === updated.userId ? updated : s))
-            : [updated, ...localSubs];
-          saveLocalSubscriptions(nextLocal);
-          return {
-            updated,
-            auditLog: body.auditLog ? mapSaasAuditLogFromRow(body.auditLog) : undefined,
-            error: null,
-          };
-        }
-      } catch {
-        // Fallback to RLS-protected direct Supabase update
-      }
+    if (!accessToken || typeof fetch !== 'function') {
+      return {
+        updated: currentRecord,
+        error: 'Verified Super Admin server session is required to update subscriptions.',
+      };
     }
-
-    const { error } = await supabase
-      .from('subscriptions')
-      .update({
-        plan_name: updated.planName,
-        expires_at: updated.expiresAt,
-        is_blocked: updated.isBlocked,
-        updated_at: updated.updatedAt,
-      })
-      .eq('user_id', targetUserId);
-
-    if (error) {
-      return { updated: currentRecord, error: error.message };
+    try {
+      const resp = await fetch(
+        resolveApiUrl(`/api/admin/subscriptions/${encodeURIComponent(targetUserId)}`),
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${accessToken}`,
+          },
+          body: JSON.stringify({
+            planName: updated.planName,
+            expiresAt: updated.expiresAt,
+            isBlocked: updated.isBlocked,
+            status: updated.status,
+            suspendedReason: updated.suspendedReason ?? '',
+            actionLabel: action,
+          }),
+        }
+      );
+      const body = (await resp.json().catch(() => ({}))) as {
+        error?: string;
+        auditLog?: Record<string, unknown>;
+      };
+      if (!resp.ok) {
+        return {
+          updated: currentRecord,
+          error:
+            body.error ||
+            (resp.status >= 500 || resp.status === 404
+              ? 'Subscription management API is temporarily unavailable.'
+              : 'Forbidden: explicit super_admin role required.'),
+        };
+      }
+      const localSubs = loadLocalSubscriptions();
+      const nextLocal = localSubs.some((s) => s.userId === updated.userId)
+        ? localSubs.map((s) => (s.userId === updated.userId ? updated : s))
+        : [updated, ...localSubs];
+      saveLocalSubscriptions(nextLocal);
+      return {
+        updated,
+        auditLog: body.auditLog ? mapSaasAuditLogFromRow(body.auditLog) : undefined,
+        error: null,
+      };
+    } catch {
+      return {
+        updated: currentRecord,
+        error: 'Unable to reach subscription management API. No changes were saved.',
+      };
     }
   }
 
@@ -5865,6 +6264,8 @@ export async function adminUpdateSubscriptionMeta(
     status?: ShopSubscriptionStatus;
     suspendedReason?: string;
     paymentEntry?: NonNullable<SubscriptionRecord['paymentHistory']>[number];
+    featureFlags?: TenantFeatureFlags;
+    aiDailyLimit?: number | null;
   },
   currentRecord: SubscriptionRecord
 ): Promise<{
@@ -5887,6 +6288,14 @@ export async function adminUpdateSubscriptionMeta(
       : patch.suspendedReason !== undefined
       ? patch.suspendedReason.trim()
       : currentRecord.suspendedReason;
+  const nextFeatureFlags: TenantFeatureFlags =
+    patch.featureFlags !== undefined
+      ? { ...(currentRecord.featureFlags ?? {}), ...patch.featureFlags }
+      : currentRecord.featureFlags ?? {};
+  const nextAiDailyLimit: number | null =
+    patch.aiDailyLimit !== undefined
+      ? patch.aiDailyLimit
+      : currentRecord.aiDailyLimit ?? null;
 
   const updated: SubscriptionRecord = {
     ...currentRecord,
@@ -5897,74 +6306,81 @@ export async function adminUpdateSubscriptionMeta(
     isBlocked: nextBlocked,
     suspendedReason: nextReason,
     paymentHistory: nextHistory,
+    featureFlags: nextFeatureFlags,
+    aiDailyLimit: nextAiDailyLimit,
     updatedAt: new Date().toISOString(),
   };
 
+  if (isDemoModeActive()) {
+    return {
+      updated: currentRecord,
+      error: 'Subscription management is disabled in Demo Mode.',
+    };
+  }
   if (isSupabaseConfigured && supabase) {
     const accessToken = await getSupabaseAccessToken();
-    if (accessToken && typeof fetch === 'function') {
-      try {
-        const resp = await fetch(
-          resolveApiUrl(`/api/admin/subscriptions/${encodeURIComponent(targetUserId)}`),
-          {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${accessToken}`,
-            },
-            body: JSON.stringify({
-              planName: updated.planName,
-              maxBranches: updated.maxBranches,
-              maxEmployees: updated.maxEmployees,
-              status: updated.status,
-              isBlocked: updated.isBlocked,
-              suspendedReason: updated.suspendedReason ?? '',
-              paymentHistory: updated.paymentHistory,
-              actionLabel: patch.paymentEntry ? 'payment_recorded' : 'plan_limits_updated',
-            }),
-          }
-        );
-        if (resp.status !== 404 && resp.status < 500) {
-          const body = (await resp.json().catch(() => ({}))) as {
-            error?: string;
-            auditLog?: Record<string, unknown>;
-          };
-          if (!resp.ok) {
-            return {
-              updated: currentRecord,
-              error: body.error || 'Forbidden: explicit super_admin role required.',
-            };
-          }
-          const localSubs = loadLocalSubscriptions();
-          const nextLocal = localSubs.some((s) => s.userId === updated.userId)
-            ? localSubs.map((s) => (s.userId === updated.userId ? updated : s))
-            : [updated, ...localSubs];
-          saveLocalSubscriptions(nextLocal);
-          return {
-            updated,
-            auditLog: body.auditLog ? mapSaasAuditLogFromRow(body.auditLog) : undefined,
-            error: null,
-          };
-        }
-      } catch {
-        // Fallback to RLS-protected direct Supabase update
-      }
+    if (!accessToken || typeof fetch !== 'function') {
+      return {
+        updated: currentRecord,
+        error: 'Verified Super Admin server session is required to update subscriptions.',
+      };
     }
-
-    const { error } = await supabase
-      .from('subscriptions')
-      .update({
-        plan_name: updated.planName,
-        is_blocked: updated.isBlocked,
-        max_branches: updated.maxBranches,
-        max_employees: updated.maxEmployees,
-        payment_history: updated.paymentHistory,
-        updated_at: updated.updatedAt,
-      })
-      .eq('user_id', targetUserId);
-
-    if (error && !isMissingColumnError(error.message)) {
-      return { updated: currentRecord, error: error.message };
+    try {
+      const resp = await fetch(
+        resolveApiUrl(`/api/admin/subscriptions/${encodeURIComponent(targetUserId)}`),
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${accessToken}`,
+          },
+          body: JSON.stringify({
+            planName: updated.planName,
+            maxBranches: updated.maxBranches,
+            maxEmployees: updated.maxEmployees,
+            status: updated.status,
+            isBlocked: updated.isBlocked,
+            suspendedReason: updated.suspendedReason ?? '',
+            paymentHistory: updated.paymentHistory,
+            ...(patch.featureFlags !== undefined ? { featureFlags: updated.featureFlags } : {}),
+            ...(patch.aiDailyLimit !== undefined ? { aiDailyLimit: updated.aiDailyLimit } : {}),
+            actionLabel: patch.paymentEntry
+              ? 'payment_recorded'
+              : patch.featureFlags !== undefined || patch.aiDailyLimit !== undefined
+              ? 'feature_entitlements_updated'
+              : 'plan_limits_updated',
+          }),
+        }
+      );
+      const body = (await resp.json().catch(() => ({}))) as {
+        error?: string;
+        auditLog?: Record<string, unknown>;
+      };
+      if (!resp.ok) {
+        return {
+          updated: currentRecord,
+          error:
+            body.error ||
+            (resp.status >= 500 || resp.status === 404
+              ? 'Subscription management API is temporarily unavailable.'
+              : 'Forbidden: explicit super_admin role required.'),
+        };
+      }
+      const localSubs = loadLocalSubscriptions();
+      const nextLocal = localSubs.some((s) => s.userId === updated.userId)
+        ? localSubs.map((s) => (s.userId === updated.userId ? updated : s))
+        : [updated, ...localSubs];
+      saveLocalSubscriptions(nextLocal);
+      return {
+        updated,
+        auditLog: body.auditLog ? mapSaasAuditLogFromRow(body.auditLog) : undefined,
+        error: null,
+      };
+    } catch {
+      return {
+        updated: currentRecord,
+        error: 'Unable to reach subscription management API. No changes were saved.',
+      };
     }
   }
 
@@ -5989,7 +6405,7 @@ export async function bulkUpsertProductsRecord(
   ws.products = Array.from(byId.values());
   saveLocalWorkspace(userId, ws);
 
-  if (isSupabaseConfigured && supabase) {
+  if (isSupabaseConfigured && supabase && !isDemoContext(userId)) {
     const authErr = await authorizeServerAction('inventory.write');
     if (authErr) return authErr;
     const res = await upsertProductsCompat(userId, items);
@@ -6016,7 +6432,7 @@ export async function updatePurchaseRecordCompat(
   }
   saveLocalWorkspace(userId, ws);
 
-  if (isSupabaseConfigured && supabase) {
+  if (isSupabaseConfigured && supabase && !isDemoContext(userId)) {
     const { error: purErr } = await supabase
       .from('purchases')
       .update({
@@ -6085,7 +6501,6 @@ export interface AskAiAssistantPayload {
   activeModule?: string;
   shopName?: string;
   branchName?: string;
-  customPermissions?: string[];
 }
 
 export interface AskAiAssistantResult {
@@ -6110,6 +6525,19 @@ export interface AskAiAssistantOptions {
 export async function fetchAiAssistantStatus(
   signal?: AbortSignal
 ): Promise<AiAssistantStatusResponse | null> {
+  if (isDemoModeActive()) {
+    return {
+      available: false,
+      configured: false,
+      enabled: false,
+      model: 'openrouter/free',
+      dailyLimit: 0,
+      usedToday: 0,
+      remainingToday: 0,
+      maxImageBytes: 4 * 1024 * 1024,
+      reason: 'AI Assistant is disabled in Demo Mode to protect real store quotas.',
+    };
+  }
   if (!isSupabaseConfigured || !supabase || typeof fetch !== 'function') {
     return {
       available: false,
@@ -6200,6 +6628,13 @@ export async function askAiAssistant(
   payload: AskAiAssistantPayload,
   options?: AskAiAssistantOptions
 ): Promise<AskAiAssistantResult> {
+  if (isDemoModeActive()) {
+    return {
+      ok: false,
+      code: 'DEMO_MODE_BLOCKED',
+      error: 'AI Assistant is disabled in Demo Mode to protect real store quotas.',
+    };
+  }
   if (!isSupabaseConfigured || !supabase || typeof fetch !== 'function') {
     return {
       ok: false,
@@ -6240,7 +6675,6 @@ export async function askAiAssistant(
       activeModule: payload.activeModule,
       shopName: payload.shopName,
       activeBranchName: payload.branchName,
-      customPermissions: payload.customPermissions,
       stream: wantsStream,
     };
 
@@ -6496,6 +6930,7 @@ async function authenticatedOmnichannelFetch(
   url: string,
   init?: RequestInit
 ): Promise<Response | null> {
+  if (isDemoModeActive()) return null;
   let token = await getSupabaseAccessToken();
   if (!token) return null;
   const staffToken = getStaffSessionHeaderToken();

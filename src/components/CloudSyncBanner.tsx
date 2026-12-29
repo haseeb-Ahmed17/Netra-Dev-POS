@@ -1,11 +1,18 @@
 import { useMemo, useState } from 'react';
 import { AlertTriangle, Check, Copy, Database, RefreshCw, X } from 'lucide-react';
-import schemaSql from '../../supabase/schema.sql?raw';
 import productsFixSql from '../../supabase/migrations/20261204_products_sync_null_normalization.sql?raw';
 import ordersFixSql from '../../supabase/migrations/20261202_orders_sync_null_normalization.sql?raw';
 import staffPinFixSql from '../../supabase/migrations/20261203_optional_staff_pin_lock.sql?raw';
 import { resolveCloudSyncSqlFix } from '../lib/cloudSyncSqlFix';
 import type { TranslationStrings } from '../i18n';
+
+const SCHEMA_SETUP_GUIDE_SQL = [
+  '-- Database schema setup is intentionally not bundled into the browser client.',
+  '-- To initialize or repair tables, policies, and storage buckets:',
+  '-- 1. Open your repository file: supabase/schema.sql',
+  '-- 2. Execute it in Supabase Dashboard -> SQL Editor (as project owner).',
+  '-- 3. Apply pending migrations in supabase/migrations/ in timestamp order.',
+].join('\n');
 
 interface CloudSyncBannerProps {
   error: string;
@@ -26,7 +33,7 @@ export function CloudSyncBanner({
   const activeSqlFix = useMemo(
     () =>
       resolveCloudSyncSqlFix(error, {
-        schemaSql,
+        schemaSql: SCHEMA_SETUP_GUIDE_SQL,
         productsFixSql,
         ordersFixSql,
         staffPinFixSql,

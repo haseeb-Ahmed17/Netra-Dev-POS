@@ -488,7 +488,9 @@ alter table public.subscriptions add column if not exists updated_at timestamptz
 
 create index if not exists idx_subscriptions_email on public.subscriptions(email);
 
-grant select, insert, update, delete on table public.subscriptions to authenticated;
+revoke all on table public.subscriptions from anon, public;
+revoke insert, update, delete, truncate on table public.subscriptions from authenticated;
+grant select on table public.subscriptions to authenticated;
 grant all privileges on table public.subscriptions to service_role;
 
 alter table public.subscriptions enable row level security;
@@ -513,11 +515,11 @@ create policy "Users can read own super admin status"
   to authenticated
   using (auth.uid() = user_id);
 
-insert into public.super_admins (user_id, email)
-select id, lower(email)
-from auth.users
-where lower(email) = 'bc260436573@vu.edu.pk'
-on conflict (user_id) do update set email = excluded.email;
+-- Seed platform Super Admin manually in Supabase SQL Editor using the verified operator account:
+--   insert into public.super_admins (user_id, email)
+--   select id, lower(email) from auth.users where lower(email) = '<OPERATOR_EMAIL>'
+--   on conflict (user_id) do update set email = excluded.email;
+-- Never hardcode a founder email in source-controlled schema files.
 
 create or replace function public.is_super_admin()
 returns boolean
@@ -545,11 +547,12 @@ create policy "Users read own subscription"
   using (auth.uid() = user_id or public.is_super_admin());
 
 drop policy if exists "Users create initial trial subscription" on public.subscriptions;
-create policy "Users create initial trial subscription"
+drop policy if exists "Super admin creates subscriptions" on public.subscriptions;
+create policy "Super admin creates subscriptions"
   on public.subscriptions
   for insert
   to authenticated
-  with check ((auth.uid() = user_id and is_blocked = false) or public.is_super_admin());
+  with check (public.is_super_admin());
 
 drop policy if exists "Super admin manages all subscriptions" on public.subscriptions;
 create policy "Super admin manages all subscriptions"

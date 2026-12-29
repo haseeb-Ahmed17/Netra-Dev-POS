@@ -316,8 +316,12 @@ export function ExecutiveDashboardView({
         return t.timeframeYesterday;
       case 'week':
         return t.timeframeWeek;
+      case 'last_week':
+        return t.timeframeLastWeek;
       case 'month':
         return t.timeframeMonth;
+      case 'last_month':
+        return t.timeframeLastMonth;
       case 'year':
         return t.timeframeYear;
       case 'custom':
@@ -333,8 +337,12 @@ export function ExecutiveDashboardView({
         return t.vsPrevPeriodLabel;
       case 'week':
         return t.vsLastWeekLabel;
+      case 'last_week':
+        return t.vsPrevPeriodLabel;
       case 'month':
         return t.vsLastMonthLabel;
+      case 'last_month':
+        return t.vsPrevPeriodLabel;
       case 'year':
         return t.vsLastYearLabel;
       case 'custom':
@@ -522,7 +530,7 @@ export function ExecutiveDashboardView({
       ...periodData.recentOrders.map((o) => [
         o.receiptNumber,
         o.createdAt,
-        o.customerName || t.walkInCustomer,
+        [o.customerName || t.walkInCustomer, o.customerPhone].filter(Boolean).join(' · '),
         getPaymentLabel(o.paymentMethod, t),
         Math.round(o.discountAmount),
         Math.round(o.taxAmount),
@@ -666,7 +674,9 @@ export function ExecutiveDashboardView({
               { id: 'today', label: t.timeframeToday },
               { id: 'yesterday', label: t.timeframeYesterday },
               { id: 'week', label: t.timeframeWeek },
+              { id: 'last_week', label: t.timeframeLastWeek },
               { id: 'month', label: t.timeframeMonth },
+              { id: 'last_month', label: t.timeframeLastMonth },
               { id: 'year', label: t.timeframeYear },
               { id: 'custom', label: t.timeframeCustom },
             ] as const
@@ -1365,7 +1375,9 @@ export function ExecutiveDashboardView({
                   { id: 'today', label: t.timeframeToday },
                   { id: 'yesterday', label: t.timeframeYesterday },
                   { id: 'week', label: t.timeframeWeek },
+                  { id: 'last_week', label: t.timeframeLastWeek },
                   { id: 'month', label: t.timeframeMonth },
+                  { id: 'last_month', label: t.timeframeLastMonth },
                   { id: 'year', label: t.timeframeYear },
                 ] as const
               ).map((tf) => {

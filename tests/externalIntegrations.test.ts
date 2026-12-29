@@ -117,7 +117,10 @@ async function runTests(): Promise<void> {
   const cipher = encryptIntegrationSecret('shpat_super_secret_token_12345', {
     encryptionKey: 'test-master-key-for-integrations',
   });
-  assert(cipher.startsWith('v1:'), 'Encrypted secret should use v1 AES-GCM envelope');
+  assert(
+    cipher.startsWith('v2:') || cipher.startsWith('v1:'),
+    'Encrypted secret should use versioned v2/v1 AES-GCM envelope'
+  );
   assert(!cipher.includes('shpat_super_secret_token_12345'), 'Ciphertext must not leak plaintext');
   const plain = decryptIntegrationSecret(cipher, {
     encryptionKey: 'test-master-key-for-integrations',

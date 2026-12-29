@@ -35,6 +35,7 @@ export interface ExternalIntegrationsEnvConfig {
   shopifyScopes?: string;
   shopifyApiVersion?: string;
   encryptionKey?: string;
+  previousEncryptionKeys?: string[];
   whatsappAccessToken?: string;
   whatsappPhoneNumberId?: string;
   allowUnsafeTestUrls?: boolean;
@@ -186,32 +187,116 @@ export interface ExternalIntegrationRouteDeps<
   resolveStaff: (req: Request, user: TUser) => Promise<VerifiedStaffContext>;
   env?: ExternalIntegrationsEnvConfig;
   fetchImpl?: typeof fetch;
+  checkWebhookRateLimit?: (
+    req: Request,
+    res: Response,
+    scope: 'webhook_integration'
+  ) => Promise<boolean>;
+  logSecurityEvent?: (input: {
+    eventType: 'unauthorized_request' | 'rate_limit_exceeded';
+    req: Request;
+    metadata?: Record<string, unknown>;
+  }) => Promise<void>;
 }
 
 const DEFAULT_SHOPIFY_SCOPES = 'read_orders,read_products,write_inventory';
 const DEFAULT_SHOPIFY_API_VERSION = '2025-01';
 const EPHEMERAL_DEV_ENCRYPTION_SECRET = crypto.randomBytes(32).toString('hex');
+let warnedMissingIntegrationKey = false;
 
-function resolveEncryptionKeyBytes(env?: ExternalIntegrationsEnvConfig): Buffer {
-  const raw =
-    env?.encryptionKey ||
-    process.env.INTEGRATION_ENCRYPTION_KEY ||
-    process.env.STAFF_SESSION_SECRET ||
-    process.env.SUPABASE_SERVICE_ROLE_KEY ||
-    EPHEMERAL_DEV_ENCRYPTION_SECRET;
-  return crypto.createHash('sha256').update(raw, 'utf8').digest();
+function deriveEncryptionKey(rawSecret: string): { key: Buffer; keyId: string } {
+  const key = crypto
+    .createHmac('sha256', rawSecret)
+    .update('smartbitz:integration-encryption:v2')
+    .digest();
+  const keyId = crypto
+    .createHash('sha256')
+    .update(`key-id:${rawSecret}`, 'utf8')
+    .digest('hex')
+    .slice(0, 8);
+  return { key, keyId };
+}
+
+function deriveLegacyV1Key(rawSecret: string): Buffer {
+  return crypto.createHash('sha256').update(rawSecret, 'utf8').digest();
+}
+
+export class MissingIntegrationEncryptionKeyError extends Error {
+  readonly code = 'SECURITY_CONFIG_MISSING';
+  readonly status = 503;
+
+  constructor(message = 'INTEGRATION_ENCRYPTION_KEY must be configured in production.') {
+    super(message);
+    this.name = 'MissingIntegrationEncryptionKeyError';
+  }
+}
+
+function isProductionEnv(): boolean {
+  return process.env.NODE_ENV === 'production' || Boolean(process.env.VERCEL);
+}
+
+function resolvePrimaryRawEncryptionSecret(env?: ExternalIntegrationsEnvConfig): string {
+  const explicit = (env?.encryptionKey ?? process.env.INTEGRATION_ENCRYPTION_KEY ?? '').trim();
+  const isStrong =
+    explicit.length >= 16 &&
+    !explicit.includes('YOUR_') &&
+    !explicit.includes('CHANGE_ME');
+  if (isStrong) {
+    return explicit;
+  }
+  if (isProductionEnv()) {
+    throw new MissingIntegrationEncryptionKeyError(
+      'INTEGRATION_ENCRYPTION_KEY must be configured (minimum 16 characters) in production.'
+    );
+  }
+  if (!warnedMissingIntegrationKey && process.env.NODE_ENV !== 'test') {
+    warnedMissingIntegrationKey = true;
+    console.warn(
+      '[SmartBitz Security] INTEGRATION_ENCRYPTION_KEY is not configured for local development. Using an ephemeral in-memory key.'
+    );
+  }
+  return EPHEMERAL_DEV_ENCRYPTION_SECRET;
+}
+
+function resolvePreviousRawEncryptionSecrets(env?: ExternalIntegrationsEnvConfig): string[] {
+  const out: string[] = [];
+  if (Array.isArray(env?.previousEncryptionKeys)) {
+    for (const k of env.previousEncryptionKeys) {
+      const clean = String(k || '').trim();
+      if (clean && !out.includes(clean)) out.push(clean);
+    }
+  }
+  const rawPrevEnv = (process.env.INTEGRATION_ENCRYPTION_KEY_PREVIOUS || '').trim();
+  if (rawPrevEnv) {
+    for (const k of rawPrevEnv.split(',')) {
+      const clean = k.trim();
+      if (clean && !out.includes(clean)) out.push(clean);
+    }
+  }
+  // Backward-compatible read fallback ONLY for credentials encrypted before INTEGRATION_ENCRYPTION_KEY was set
+  if (!env?.encryptionKey && !process.env.INTEGRATION_ENCRYPTION_KEY) {
+    const legacyStaff = (process.env.STAFF_SESSION_SECRET || '').trim();
+    const legacySvc = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+    if (legacyStaff && !out.includes(legacyStaff)) out.push(legacyStaff);
+    if (legacySvc && !out.includes(legacySvc)) out.push(legacySvc);
+  }
+  return out;
+}
+
+export function getActiveEncryptionKeyId(env?: ExternalIntegrationsEnvConfig): string {
+  return deriveEncryptionKey(resolvePrimaryRawEncryptionSecret(env)).keyId;
 }
 
 export function encryptIntegrationSecret(
   plaintext: string,
   env?: ExternalIntegrationsEnvConfig
 ): string {
-  const key = resolveEncryptionKeyBytes(env);
+  const { key, keyId } = deriveEncryptionKey(resolvePrimaryRawEncryptionSecret(env));
   const iv = crypto.randomBytes(12);
   const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
   const encrypted = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
   const tag = cipher.getAuthTag();
-  return `v1:${iv.toString('base64')}:${tag.toString('base64')}:${encrypted.toString('base64')}`;
+  return `v2:${keyId}:${iv.toString('base64')}:${tag.toString('base64')}:${encrypted.toString('base64')}`;
 }
 
 export function decryptIntegrationSecret(
@@ -219,17 +304,80 @@ export function decryptIntegrationSecret(
   env?: ExternalIntegrationsEnvConfig
 ): string {
   const parts = String(ciphertext || '').split(':');
-  if (parts.length !== 4 || parts[0] !== 'v1') {
-    throw new Error('Invalid encrypted credential envelope.');
+  const primaryRaw = resolvePrimaryRawEncryptionSecret(env);
+  const previousRaws = resolvePreviousRawEncryptionSecrets(env);
+  const allRaws = [primaryRaw, ...previousRaws.filter((k) => k !== primaryRaw)];
+
+  if (parts.length === 5 && parts[0] === 'v2') {
+    const [, keyId, ivB64, tagB64, dataB64] = parts;
+    const iv = Buffer.from(ivB64, 'base64');
+    const tag = Buffer.from(tagB64, 'base64');
+    const data = Buffer.from(dataB64, 'base64');
+
+    const derived = allRaws.map((raw) => deriveEncryptionKey(raw));
+    const ordered = [
+      ...derived.filter((entry) => entry.keyId === keyId),
+      ...derived.filter((entry) => entry.keyId !== keyId),
+    ];
+
+    for (const candidate of ordered) {
+      try {
+        const decipher = crypto.createDecipheriv('aes-256-gcm', candidate.key, iv);
+        decipher.setAuthTag(tag);
+        const decrypted = Buffer.concat([decipher.update(data), decipher.final()]);
+        return decrypted.toString('utf8');
+      } catch {
+        // try next key in keyring for safe rotation
+      }
+    }
+    throw new Error('Unable to decrypt integration credentials with configured key ring.');
   }
-  const key = resolveEncryptionKeyBytes(env);
-  const iv = Buffer.from(parts[1], 'base64');
-  const tag = Buffer.from(parts[2], 'base64');
-  const data = Buffer.from(parts[3], 'base64');
-  const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
-  decipher.setAuthTag(tag);
-  const decrypted = Buffer.concat([decipher.update(data), decipher.final()]);
-  return decrypted.toString('utf8');
+
+  if (parts.length === 4 && parts[0] === 'v1') {
+    const iv = Buffer.from(parts[1], 'base64');
+    const tag = Buffer.from(parts[2], 'base64');
+    const data = Buffer.from(parts[3], 'base64');
+    for (const raw of allRaws) {
+      try {
+        const decipher = crypto.createDecipheriv('aes-256-gcm', deriveLegacyV1Key(raw), iv);
+        decipher.setAuthTag(tag);
+        const decrypted = Buffer.concat([decipher.update(data), decipher.final()]);
+        return decrypted.toString('utf8');
+      } catch {
+        // try next key in keyring for legacy migration compatibility
+      }
+    }
+    throw new Error('Unable to decrypt legacy v1 integration credentials with configured key ring.');
+  }
+
+  throw new Error('Invalid encrypted credential envelope.');
+}
+
+export function needsEncryptionRotation(
+  ciphertext: string,
+  env?: ExternalIntegrationsEnvConfig
+): boolean {
+  const parts = String(ciphertext || '').split(':');
+  if (parts.length !== 5 || parts[0] !== 'v2') {
+    return true;
+  }
+  return parts[1] !== getActiveEncryptionKeyId(env);
+}
+
+export function reencryptIntegrationSecret(
+  ciphertext: string,
+  env?: ExternalIntegrationsEnvConfig
+): { ciphertext: string; rotated: boolean; keyId: string } {
+  const activeKeyId = getActiveEncryptionKeyId(env);
+  if (!needsEncryptionRotation(ciphertext, env)) {
+    return { ciphertext, rotated: false, keyId: activeKeyId };
+  }
+  const plaintext = decryptIntegrationSecret(ciphertext, env);
+  return {
+    ciphertext: encryptIntegrationSecret(plaintext, env),
+    rotated: true,
+    keyId: activeKeyId,
+  };
 }
 
 function sha256Hex(input: string): string {
@@ -793,6 +941,7 @@ export function registerExternalIntegrationRoutes<
     shopifyApiVersion:
       deps.env?.shopifyApiVersion ?? process.env.SHOPIFY_API_VERSION ?? DEFAULT_SHOPIFY_API_VERSION,
     encryptionKey: deps.env?.encryptionKey ?? process.env.INTEGRATION_ENCRYPTION_KEY,
+    previousEncryptionKeys: deps.env?.previousEncryptionKeys,
     whatsappAccessToken: deps.env?.whatsappAccessToken ?? process.env.WHATSAPP_ACCESS_TOKEN,
     whatsappPhoneNumberId: deps.env?.whatsappPhoneNumberId ?? process.env.WHATSAPP_PHONE_NUMBER_ID,
     allowUnsafeTestUrls: deps.env?.allowUnsafeTestUrls ?? false,
@@ -2482,6 +2631,9 @@ window.close();
   // 7. SHOPIFY WEBHOOK RECEIVER (HMAC verified + checkout-only + cancel/update)
   // -------------------------------------------------------------------------
   app.post('/api/integrations/shopify/webhooks', async (req: Request, res: Response) => {
+    if (deps.checkWebhookRateLimit && !(await deps.checkWebhookRateLimit(req, res, 'webhook_integration'))) {
+      return;
+    }
     const env = getEnvConfig();
     const rawBody =
       (req as Request & { rawBody?: Buffer }).rawBody ?? JSON.stringify(req.body ?? {});
@@ -2494,6 +2646,13 @@ window.close();
       return res.status(503).json({ ok: false, error: 'Shopify webhook secret not configured.' });
     }
     if (!verifyShopifyWebhookHmac(rawBody, hmacHeader, env.shopifyApiSecret)) {
+      if (deps.logSecurityEvent) {
+        await deps.logSecurityEvent({
+          eventType: 'unauthorized_request',
+          req,
+          metadata: { reason: 'invalid_shopify_webhook_hmac' },
+        });
+      }
       return res.status(401).json({ ok: false, error: 'Invalid Shopify webhook HMAC signature.' });
     }
     if (!shopDomain) {
@@ -2623,6 +2782,9 @@ window.close();
   // 8. WOOCOMMERCE WEBHOOK RECEIVER (HMAC verified + checkout-only)
   // -------------------------------------------------------------------------
   app.post('/api/integrations/woocommerce/webhooks', async (req: Request, res: Response) => {
+    if (deps.checkWebhookRateLimit && !(await deps.checkWebhookRateLimit(req, res, 'webhook_integration'))) {
+      return;
+    }
     const rawBody =
       (req as Request & { rawBody?: Buffer }).rawBody ?? JSON.stringify(req.body ?? {});
     const sigHeader = req.header('x-wc-webhook-signature') || '';
@@ -2769,6 +2931,9 @@ window.close();
   // 9. CUSTOM WEBSITE WEBHOOK / ORDER INGEST (Signed HMAC + Checkout-Only)
   // -------------------------------------------------------------------------
   app.post('/api/integrations/custom/webhooks/orders', async (req: Request, res: Response) => {
+    if (deps.checkWebhookRateLimit && !(await deps.checkWebhookRateLimit(req, res, 'webhook_integration'))) {
+      return;
+    }
     const rawBody =
       (req as Request & { rawBody?: Buffer }).rawBody ?? JSON.stringify(req.body ?? {});
     const apiKeyHeader = String(req.header('x-smartbitz-key') || '').trim();
