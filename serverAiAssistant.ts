@@ -343,6 +343,27 @@ export class SupabaseAiQuotaStore implements AiQuotaStore {
       );
     }
     if (error) {
+      const safeCode =
+        typeof error.code === 'string' && error.code.trim()
+          ? error.code.trim().slice(0, 32)
+          : 'unknown';
+      const safeMessage = sanitizeTextForAi(
+        typeof error.message === 'string' ? error.message : 'Unknown RPC error',
+        240
+      )
+        .replace(/Bearer\s+\S+/gi, 'Bearer [REDACTED]')
+        .replace(/\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/g, '[REDACTED_JWT]')
+        .replace(/\b(?:sk|sb_secret|sb_publishable)-[A-Za-z0-9_-]+\b/gi, '[REDACTED_KEY]')
+        .replace(
+          /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi,
+          '[UUID]'
+        )
+        .replace(/\s+/g, ' ')
+        .trim();
+      console.error('[SmartBitz AI Quota] reserve_ai_daily_quota RPC failed', {
+        code: safeCode,
+        message: safeMessage || 'Unknown RPC error',
+      });
       throw new AiQuotaUnavailableError('AI quota reservation failed. Please retry shortly.');
     }
     const row = firstRpcRow(data);
